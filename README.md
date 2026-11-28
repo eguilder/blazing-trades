@@ -39,6 +39,12 @@ A collection of tools for downloading IBKR market data, inspecting option positi
 3. **Visualize the strategy.** Pass the same CSV and fitted ruleset to **`short_strangle_backtest.py`** for a terminal trade report. For charts and an interactive trades table, open **`short_strangle_backtest.html`** and load both files.
 4. **Plan for expiration.** Run **`opex_spot.py`** to download its own Yahoo Finance data, then open the generated **`opex_study_results.csv`** in **`opex_spot.html`** to see the next monthly implied move. Use **`max_pain_ibkr.py`** with a ticker, a monthly expiry, and `--payout-report top10` or `within-1sd` to review max pain and the payout by strike from IBKR.
 
+## DeGiro workflow
+
+1. **Filter positions by expiration.** Install **`DeGiro-Options-Month-Buttons.user.js`** in Tampermonkey and open the DeGiro portfolio page. Choose an expiry month to focus on those option positions, or select **ALL** to restore the full view.
+2. **Review portfolio exposure.** Start TWS or IB Gateway with API access enabled, then run **`greeks_service.py`**. Install **`DeGiro-Greeks-Overlay-1.0.user.js`** in Tampermonkey and open the portfolio page to see IBKR delta and theta on your DeGiro option rows. The overlay also shows extrinsic premium by ticker, total theta, and share-equivalent delta exposure.
+3. **Report realized P&L.** Export your DeGiro transaction history as a CSV and pass it to **`pl_report.py`** for a monthly realized P&L report. Use `--details` for the per-product breakdown or `--write` to export the report to Excel.
+
 ## Getting started
 
 Install the shared dependencies with `python -m pip install -r requirements.txt`.
@@ -53,83 +59,7 @@ local ruleset JSON files saved there.
 
 ---
 
-## IBKR Historical OHLCV
-
-**File:** `ibkr_historical.py`
-
-Downloads historical stock candles from IBKR and writes them to CSV. The
-positional arguments are the ticker, history lookback, and candle timeframe.
-Use `y` for years in the history argument, and `m`, `h`, or `d` suffixes for
-minutes, hours, or days in the timeframe argument. Supported values
-include `1m`, `5m`, `15m`, `30m`, `1h`, `2h`, `4h`, `8h`, and `1d`.
-
-TWS or IB Gateway must be running with API access enabled. Delayed data is the
-default, and regular trading hours are used unless `--include-extended-hours`
-is supplied.
-
-```powershell
-py -3 .\ibkr_historical.py MPWR 1y 1d --output .\data\mpwr_1d.csv
-py -3 .\ibkr_historical.py AAPL 2y 5m --output .\data\aapl_5m.csv
-py -3 .\ibkr_historical.py MSFT 1y 1h --market-data-type 1 --include-extended-hours
-```
-
-The script chunks requests to fit IBKR historical-data limits and deduplicates
-overlapping boundary candles. The CSV contains `timestamp`, `open`, `high`, `low`,
-`close`, `volume`, `average`, and `bar_count`. Use `1d` for either short-strangle
-backtester or the optimizer. Large multi-year minute-bar downloads can take a
-long time because IBKR applies historical-request pacing limits.
-
----
-
-## Section 1 — OPEX Range Dashboard
-
-### Data pipeline (`opex_spot.py`)
-
-Downloads stock candles and listed option chains from Yahoo Finance. It samples
-standard monthly expiration weeks over a configurable 12-month lookback and
-calculates the next monthly expiration's implied move using the near-the-money
-call and put premiums. Edit `TICKERS`, `NUM_MONTHS`, or `OUTPUT_CSV` in the
-script to change the defaults.
-
-### Usage
-
-**Step 1** — Run the pipeline:
-
-```bash
-pip install pandas yfinance
-python opex_spot.py
-```
-
-This generates `opex_study_results.csv`.
-
-### Browser dashboard (`opex_spot.html`)
-
-Open the page in your browser, select the generated CSV, and choose a ticker
-to view its historical ranges and implied move. You can use the repository's
-`opex_study_results.csv` to open the dashboard without regenerating the data.
-
-### What It Shows
-
-| Column | Description |
-|---|---|
-| `week_high` / `week_low` | Realized weekly spot range |
-| `range_percent` | Weekly range normalized |
-| `expiration_close` | Close on the monthly expiration date |
-| `close_position_in_range` | Where price closed within the range |
-| `expected_move` | ATM call + put premium |
-| `implied_upper` / `implied_lower` | Implied move bounds |
-| `high_oi_put_strike` | Highest near-the-money put OI (support) |
-| `high_oi_call_strike` | Highest near-the-money call OI (resistance) |
-
-OI strikes are filtered to `spot ± (2 × expected move)` to keep analysis near-the-money.
-
-### Supported Underlyings
-
-MSTR, NVDA, MPWR, MU, INTC, AAPL, META, AMZN, MSFT, AMD, RKLB, SOXX, QQQ, and SPY by default.
-
----
-
-## Section 2 — DeGiro Options Tools
+## Section 1 — DeGiro Options Tools
 
 Two Tampermonkey userscripts that enhance the DeGiro portfolio page with options-specific features.
 
@@ -253,7 +183,37 @@ Add further underlyings by extending the `UNDERLYINGS` dict in `greeks_service.p
 
 ---
 
-## Section 3 - IBKR Option Greeks Summary
+## Section 2 — IBKR Tools
+
+### IBKR Historical OHLCV
+
+**File:** `ibkr_historical.py`
+
+Downloads historical stock candles from IBKR and writes them to CSV. The
+positional arguments are the ticker, history lookback, and candle timeframe.
+Use `y` for years in the history argument, and `m`, `h`, or `d` suffixes for
+minutes, hours, or days in the timeframe argument. Supported values
+include `1m`, `5m`, `15m`, `30m`, `1h`, `2h`, `4h`, `8h`, and `1d`.
+
+TWS or IB Gateway must be running with API access enabled. Delayed data is the
+default, and regular trading hours are used unless `--include-extended-hours`
+is supplied.
+
+```powershell
+py -3 .\ibkr_historical.py MPWR 1y 1d --output .\data\mpwr_1d.csv
+py -3 .\ibkr_historical.py AAPL 2y 5m --output .\data\aapl_5m.csv
+py -3 .\ibkr_historical.py MSFT 1y 1h --market-data-type 1 --include-extended-hours
+```
+
+The script chunks requests to fit IBKR historical-data limits and deduplicates
+overlapping boundary candles. The CSV contains `timestamp`, `open`, `high`, `low`,
+`close`, `volume`, `average`, and `bar_count`. Use `1d` for either short-strangle
+backtester or the optimizer. Large multi-year minute-bar downloads can take a
+long time because IBKR applies historical-request pacing limits.
+
+---
+
+### IBKR Option Greeks Summary
 
 **File:** `ibkr_option_greeks.py`
 
@@ -268,7 +228,7 @@ are positive (premium received) and long positions are negative (premium paid).
 subtracts intrinsic value first; it is scaled by the option multiplier and
 broken down by expiration month.
 
-### Usage
+#### Usage
 
 ```powershell
 pip install -r requirements.txt
@@ -280,7 +240,7 @@ script connects to `127.0.0.1:7496`, uses delayed market data, and starts with
 client id `778` so it does not collide with `greeks_service.py`, which defaults
 to `777`.
 
-### Options
+#### Options
 
 | Flag | Default | Description |
 |---|---:|---|
@@ -312,7 +272,7 @@ with `--option-exchange` if a specific venue is required.
 
 ---
 
-## Section 4 - IBKR Option Max Pain
+### IBKR Option Max Pain
 
 **File:** `max_pain_ibkr.py`
 
@@ -343,7 +303,7 @@ The script automatically uses IBKR trading classes `ASL` for ASML and `ADY` for 
 
 TWS or IB Gateway must be running with API access enabled. Use `--market-data-type 1` for live data when the account has the required subscriptions. The default connection is `127.0.0.1:7496` with client id `779`; override with `--host`, `--port`, and `--client-id`.
 
-## Section 5 — Short-Strangle Spot Check
+### Short-Strangle Spot Check
 
 **File:** `short_strangle_spot_check.py`
 
@@ -421,7 +381,7 @@ Default decision thresholds:
 The script is stateless and does not write files, send notifications, schedule
 jobs, or submit orders.
 
-## Section 6 — Short-Strangle Daily-Bar Backtest
+### Short-Strangle Daily-Bar Backtest
 
 **File:** `short_strangle_backtest.py`
 
@@ -515,7 +475,7 @@ If that would overwrite the input ruleset, it saves
 `<csv_stem>_refined_rules.json` instead. Results measure fit on the supplied
 sample and use estimated fills.
 
-## Section 7 — Realized P&L Report
+## Section 3 — Realized P&L Report
 
 **File:** `pl_report.py`
 
@@ -549,6 +509,54 @@ python pl_report.py trades.csv [--details] [--write] [--output report.xlsx]
 | Product + Month P&L | Per-product breakdown — closed qty, first open, last close, realized P&L |
 
 Always printed to the console. Use `--write` or `--output` to also export an Excel file with all three views as separate sheets.
+
+## Section 4 — OPEX Range Dashboard
+
+### Data pipeline (`opex_spot.py`)
+
+Downloads stock candles and listed option chains from Yahoo Finance. It samples
+standard monthly expiration weeks over a configurable 12-month lookback and
+calculates the next monthly expiration's implied move using the near-the-money
+call and put premiums. Edit `TICKERS`, `NUM_MONTHS`, or `OUTPUT_CSV` in the
+script to change the defaults.
+
+### Usage
+
+**Step 1** — Run the pipeline:
+
+```bash
+pip install pandas yfinance
+python opex_spot.py
+```
+
+This generates `opex_study_results.csv`.
+
+### Browser dashboard (`opex_spot.html`)
+
+Open the page in your browser, select the generated CSV, and choose a ticker
+to view its historical ranges and implied move. You can use the repository's
+`opex_study_results.csv` to open the dashboard without regenerating the data.
+
+### What It Shows
+
+| Column | Description |
+|---|---|
+| `week_high` / `week_low` | Realized weekly spot range |
+| `range_percent` | Weekly range normalized |
+| `expiration_close` | Close on the monthly expiration date |
+| `close_position_in_range` | Where price closed within the range |
+| `expected_move` | ATM call + put premium |
+| `implied_upper` / `implied_lower` | Implied move bounds |
+| `high_oi_put_strike` | Highest near-the-money put OI (support) |
+| `high_oi_call_strike` | Highest near-the-money call OI (resistance) |
+
+OI strikes are filtered to `spot ± (2 × expected move)` to keep analysis near-the-money.
+
+### Supported Underlyings
+
+MSTR, NVDA, MPWR, MU, INTC, AAPL, META, AMZN, MSFT, AMD, RKLB, SOXX, QQQ, and SPY by default.
+
+---
 
 ## Test scripts
 
