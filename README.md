@@ -293,11 +293,10 @@ TWS or IB Gateway must be running with API access enabled. Use `--market-data-ty
 
 **File:** `short_strangle_spot_check.py`
 
-The strategy thresholds live in `short_strangle_rules.json`. The live spot
-check and text-mode backtester load this file through `short_strangle_rules.py`,
-which applies the common decision precedence. The HTML backtester uses the
-same JSON file selected with its **Load shared ruleset JSON** button; load
-`short_strangle_rules.json` before running it.
+Strategy rulesets live in `data/`. The text-mode backtester defaults to
+`data/short_strangle_rules.json`, and the live spot checker requires a path
+through `--ruleset`. Both use `short_strangle_rules.py` to apply the same decision
+rules. In the HTML backtester, select a ruleset using **Load shared ruleset JSON**.
 
 Reads short call/put pairs from the current IBKR portfolio and prints a
 read-only indication for each underlying and expiration: `HOLD`,
@@ -335,8 +334,8 @@ spot plus or minus the combined put and call premium; outside hours the report
 labels whether it used bid/ask mids or a last/close fallback.
 
 ```powershell
-py -3 .\short_strangle_spot_check.py --ruleset .\data\short_strangle_rules_custom.json
-py -3 .\short_strangle_spot_check.py --ruleset .\data\short_strangle_rules_custom.json --symbol AAPL --market-data-type 3
+py -3 .\short_strangle_spot_check.py --ruleset .\data\short_strangle_rules.json
+py -3 .\short_strangle_spot_check.py --ruleset .\data\short_strangle_rules.json --symbol AAPL --market-data-type 3
 ```
 
 The spot-check requires an explicit `--ruleset PATH` on every invocation. The
@@ -380,11 +379,11 @@ quotes are not included in the ticker CSV.
 ```powershell
 py -3 .\short_strangle_backtest.py .\data\mpwr_1d.csv
 py -3 .\short_strangle_backtest.py .\data\mpwr_1d.csv --start 2025-11-04 --end 2026-11-04
-py -3 .\short_strangle_backtest.py .\data\mpwr_1d.csv --ruleset .\data\short_strangle_rules_custom.json
+py -3 .\short_strangle_backtest.py .\data\mpwr_1d.csv --ruleset .\data\short_strangle_rules_mpwr.json
 ```
 
 The HTML page exports customized settings as `short_strangle_rules_custom.json`
-in the same schema.
+in the same schema. Save exported rulesets under `data/` when adding them to the repository.
 
 The output prints alert events, every estimated option cash-flow row, hedge
 share entries/exits, and total estimated P&L. Daily bars mean fills are
@@ -395,7 +394,7 @@ most 0.20 delta for replacement legs and repositions threatened legs at 0.35
 delta above 28 DTE with no upper limit, and rolls at 20 DTE or less when
 a leg reaches the 0.25 alert delta. It also includes early-reposition, hedge,
 low-delta, and temporary-close-review conditions shared with the live spot
-check. Python scripts load the repository JSON automatically; command-line
+check. The text-mode backtester loads the default ruleset automatically; command-line
 options can override supported defaults for individual runs. The final daily
 bar is reserved for closing positions. A stock hedge cannot be increased while
 open. The backtester exits it on a daily-close retracement from its post-entry
@@ -406,7 +405,7 @@ threatened at the time limit, it closes the stock hedge and repositions the
 option combo instead.
 
 **HTML backtester:** `short_strangle_backtest.html` loads the same ticker CSV
-and `short_strangle_rules.json` in the browser. Select the JSON with the page
+and a ruleset such as `data/short_strangle_rules.json` in the browser. Select the JSON with the page
 button before running; local HTML pages cannot reliably read neighboring files
 automatically. After editing values, use **Download customized ruleset JSON**
 to save them for later use by the page or either Python script.

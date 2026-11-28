@@ -32,12 +32,12 @@ class ShortStrangleDecisionTests(unittest.TestCase):
         action, _ = decision(legs, 100, 0.30, 1.25, 0.35, 0.45)
         self.assertEqual(action, "REPOSITION")
 
-    def test_early_roll_guard_repositions_between_21_and_24_dte(self):
+    def test_early_reposition_is_not_blocked_by_high_leg_or_combined_delta(self):
         expiry = (date.today() + timedelta(days=22)).strftime("%Y%m%d")
-        legs = {"P": leg("P", 90, delta=-0.34, expiry=expiry), "C": leg("C", 110, delta=0.04, expiry=expiry)}
-        action, reasons = decision(legs, 100, 0.30, 1.25, 0.25, 0.45)
-        self.assertEqual(action, "REPOSITION")
-        self.assertTrue(any("combined absolute delta" in reason for reason in reasons))
+        legs = {"P": leg("P", 90, delta=-0.28, expiry=expiry), "C": leg("C", 110, delta=0.56, expiry=expiry)}
+        result = decision(legs, 100, 0.30, 1.25, 0.25, 0.45)
+        self.assertEqual(result.action, "REPOSITION")
+        self.assertEqual(result.replacement_rights, ("P", "C"))
 
     def test_full_roll_starts_at_20_dte(self):
         expiry = (date.today() + timedelta(days=20)).strftime("%Y%m%d")

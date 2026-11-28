@@ -14,7 +14,6 @@ from __future__ import annotations
 import argparse
 import csv
 import math
-import os
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -23,44 +22,13 @@ from statistics import NormalDist
 
 import short_strangle_rules as shared_rules
 from short_strangle_rules import (
-    ALERT_DELTA,
-    CLOSE_REVIEW_DELTA,
-    CONTRACT_MULTIPLIER,
-    ENTRY_DELTA,
-    ENTRY_DTE,
-    HEDGE_MAX_CALL_DELTA,
-    HEDGE_MAX_HOLD_DAYS,
-    LONG_REPOSITION_MIN_DTE,
-    REPLACEMENT_DELTA,
-    THREAT_DELTA,
-    VOL_SPIKE_RATIO,
-    VOL_WINDOW,
-    VOL_BASELINE_WINDOW,
-    SHARES_PER_CONTRACT,
-    SINGLE_LEG_KEEP_DELTA_MIN,
-    LOW_DELTA_REPLACEMENT_TARGET,
-    RULESET_PATH,
-    configure_ruleset,
-    load_ruleset,
+    configure_ruleset as activate_ruleset,
     classify_position,
     next_monthly_expiry,
 )
 
 
 NORM = NormalDist()
-RULE_CONSTANT_NAMES = (
-    "ALERT_DELTA", "CLOSE_REVIEW_DELTA", "CONTRACT_MULTIPLIER", "ENTRY_DELTA",
-    "ENTRY_DTE", "HEDGE_MAX_CALL_DELTA", "HEDGE_MAX_HOLD_DAYS", "LONG_REPOSITION_MIN_DTE", "REPLACEMENT_DELTA", "THREAT_DELTA",
-    "VOL_SPIKE_RATIO", "VOL_WINDOW", "VOL_BASELINE_WINDOW", "SHARES_PER_CONTRACT",
-    "SINGLE_LEG_KEEP_DELTA_MIN", "LOW_DELTA_REPLACEMENT_TARGET",
-)
-
-
-def activate_ruleset(path: Path) -> dict:
-    selected = configure_ruleset(path)
-    for name in RULE_CONSTANT_NAMES:
-        globals()[name] = getattr(shared_rules, name)
-    return selected
 
 
 @dataclass(frozen=True)
@@ -96,34 +64,42 @@ class Trade:
 
 
 def parse_args() -> argparse.Namespace:
-    selection = argparse.ArgumentParser(add_help=False)
-    selection.add_argument("--ruleset", type=Path, default=RULESET_PATH)
-    selection_args, _ = selection.parse_known_args()
-    parameters = load_ruleset(selection_args.ruleset)["parameters"]
     parser = argparse.ArgumentParser(
         description="Approximate daily-bar backtest for the short-strangle rules."
     )
     parser.add_argument("csv", type=Path, help="OHLC CSV from ibkr_historical.py")
-    parser.add_argument("--ruleset", type=Path, default=selection_args.ruleset,
+    parser.add_argument("--ruleset", type=Path, default=shared_rules.RULESET_PATH,
                         help="Ruleset JSON to use (default: selected by SHORT_STRANGLE_RULESET or repository ruleset)")
     parser.add_argument("--start", help="Backtest start date YYYY-MM-DD; default is last year in the CSV")
     parser.add_argument("--end", help="Backtest end date YYYY-MM-DD; default is latest date in the CSV")
-    parser.add_argument("--entry-dte", type=int, default=parameters["entry_dte"], help=f"Calendar DTE for each new strangle (default: {parameters['entry_dte']})")
-    parser.add_argument("--entry-delta", type=float, default=parameters["entry_delta"], help=f"Absolute delta target for new legs (default: {parameters['entry_delta']})")
-    parser.add_argument("--alert-delta", type=float, default=parameters["alert_delta"], help=f"General action alert delta (default: {parameters['alert_delta']})")
-    parser.add_argument("--threat-delta", type=float, default=parameters["threat_delta"], help=f"Long-DTE threatened-leg delta (default: {parameters['threat_delta']})")
-    parser.add_argument("--close-review-delta", type=float, default=parameters["close_review_delta"], help=f"Temporary-close review delta (default: {parameters['close_review_delta']})")
-    parser.add_argument("--replacement-delta", type=float, default=parameters["replacement_delta"], help=f"Target delta for replacement legs (default: {parameters['replacement_delta']})")
+    parser.add_argument("--entry-dte", type=int, help="Calendar DTE for each new strangle")
+    parser.add_argument("--entry-delta", type=float, help="Absolute delta target for new legs")
+    parser.add_argument("--alert-delta", type=float, help="General action alert delta")
+    parser.add_argument("--threat-delta", type=float, help="Long-DTE threatened-leg delta")
+    parser.add_argument("--close-review-delta", type=float, help="Temporary-close review delta")
+    parser.add_argument("--replacement-delta", type=float, help="Target delta for replacement legs")
     parser.add_argument("--risk-free-rate", type=float, default=0.05)
-    parser.add_argument("--vol-window", type=int, default=parameters["vol_window"], help=f"Rolling realized-volatility window (default: {parameters['vol_window']} bars)")
-    parser.add_argument("--vol-baseline-window", type=int, default=parameters["vol_baseline_window"], help=f"Baseline volatility window (default: {parameters['vol_baseline_window']} bars)")
-    parser.add_argument("--vol-spike-ratio", type=float, default=parameters["vol_spike_ratio"])
-    parser.add_argument("--hedge-max-call-delta", type=float, default=parameters["hedge_max_call_delta"])
+    parser.add_argument("--vol-window", type=int, help="Rolling realized volatility window in bars")
+    parser.add_argument("--vol-baseline-window", type=int, help="Baseline volatility window in bars")
+    parser.add_argument("--vol-spike-ratio", type=float)
+    parser.add_argument("--hedge-max-call-delta", type=float)
     parser.add_argument("--strike-step", type=float, default=5.0, help="Synthetic option strike increment (default: 5)")
-    parser.add_argument("--multiplier", type=int, default=parameters["contract_multiplier"])
-    parser.add_argument("--shares-per-contract", type=int, default=parameters["shares_per_contract"])
+    parser.add_argument("--multiplier", type=int)
+    parser.add_argument("--shares-per-contract", type=int)
     args = parser.parse_args()
-    activate_ruleset(args.ruleset)
+    try:
+        args.ruleset = args.ruleset.expanduser().resolve()
+        parameters = activate_ruleset(args.ruleset)["parameters"]
+    except (OSError, ValueError, RuntimeError) as exc:
+        parser.error(f"could not load ruleset {args.ruleset}: {exc}")
+    for destination in (
+        "entry_dte", "entry_delta", "alert_delta", "threat_delta", "close_review_delta",
+        "replacement_delta", "vol_window", "vol_baseline_window", "vol_spike_ratio",
+        "hedge_max_call_delta", "multiplier", "shares_per_contract",
+    ):
+        if getattr(args, destination) is None:
+            key = "contract_multiplier" if destination == "multiplier" else destination
+            setattr(args, destination, parameters[key])
     return args
 
 
@@ -423,7 +399,7 @@ def run_backtest(bars: list[Bar], args: argparse.Namespace) -> tuple[list[Trade]
                 and bar.close > hedge_entry_price
                 and abs_call >= args.alert_delta
             )
-            max_age = hedge_age >= HEDGE_MAX_HOLD_DAYS
+            max_age = hedge_age >= shared_rules.HEDGE_MAX_HOLD_DAYS
             option_action = action in {"ROLL", "REPOSITION", "TEMPORARY_CLOSE_REVIEW"}
             if retraced or continued_divergence or max_age or option_action:
                 hedge_exit_cash = bar.close * hedge_shares
@@ -431,7 +407,7 @@ def run_backtest(bars: list[Bar], args: argparse.Namespace) -> tuple[list[Trade]
                 exit_reason = (
                     "price retraced from post-entry high" if retraced else
                     "upside divergence; reposition the short-call risk" if continued_divergence else
-                    f"{HEDGE_MAX_HOLD_DAYS}-trading-bar hedge limit" if max_age else
+                    f"{shared_rules.HEDGE_MAX_HOLD_DAYS}-trading-bar hedge limit" if max_age else
                     f"closing hedge before option {action.lower()}"
                 )
                 trades.append(Trade(
@@ -452,7 +428,7 @@ def run_backtest(bars: list[Bar], args: argparse.Namespace) -> tuple[list[Trade]
                 if reposition_after_hedge and action not in {"ROLL", "REPOSITION", "TEMPORARY_CLOSE_REVIEW"}:
                     action = "REPOSITION"
                     replacement_rights = (
-                        ("P", "C") if abs_put < SINGLE_LEG_KEEP_DELTA_MIN else ("C",)
+                        ("P", "C") if abs_put < shared_rules.SINGLE_LEG_KEEP_DELTA_MIN else ("C",)
                     )
                     reason = (
                         "hedge duration ended while the short call remained threatened; "
@@ -490,14 +466,16 @@ def run_backtest(bars: list[Bar], args: argparse.Namespace) -> tuple[list[Trade]
             continue
 
         if action == "ROLL":
-            new_expiry = next_monthly_expiry(bar.day + timedelta(days=args.entry_dte))
+            target_day = bar.day + timedelta(days=args.entry_dte)
+            latest_expiry = max(leg.expiry for leg in legs.values())
+            new_expiry = next_monthly_expiry(max(target_day, latest_expiry + timedelta(days=1)))
             rights = list(replacement_rights)
             try:
                 new_strikes = {
                     right: choose_strike(
                         bar.close, new_expiry, bar.day, vol,
-                        LOW_DELTA_REPLACEMENT_TARGET
-                        if abs(values[right][1]) < SINGLE_LEG_KEEP_DELTA_MIN
+                        shared_rules.LOW_DELTA_REPLACEMENT_TARGET
+                        if abs(values[right][1]) < shared_rules.SINGLE_LEG_KEEP_DELTA_MIN
                         else args.replacement_delta,
                         right, args,
                     )[0]
@@ -528,8 +506,8 @@ def run_backtest(bars: list[Bar], args: argparse.Namespace) -> tuple[list[Trade]
                 try:
                     leg_expiry = legs[right].expiry
                     target_delta = (
-                        LOW_DELTA_REPLACEMENT_TARGET
-                        if abs(values[right][1]) < SINGLE_LEG_KEEP_DELTA_MIN
+                        shared_rules.LOW_DELTA_REPLACEMENT_TARGET
+                        if abs(values[right][1]) < shared_rules.SINGLE_LEG_KEEP_DELTA_MIN
                         else args.replacement_delta
                     )
                     new_strike, _, _ = choose_strike(bar.close, leg_expiry, bar.day, vol, target_delta, right, args)
@@ -569,9 +547,12 @@ def print_report(trades: list[Trade], pnl: float, messages: list[str], bars: lis
     print("Approximation: daily closes + Black-Scholes prices using rolling realized volatility; no historical option quotes.")
     print(f"Entry DTE target: {args.entry_dte}; entry delta: {args.entry_delta:.2f}; replacement delta: {args.replacement_delta:.2f}; alert delta: {args.alert_delta:.2f}; long-DTE reposition delta: {args.threat_delta:.2f}")
     print("Expiry selection: standard monthly expirations only (third Friday, shifted to Thursday when the market is closed). Entry/roll DTE is a target; the first monthly expiry on or after it is used.")
-    print(f"Long-DTE reposition: DTE > {LONG_REPOSITION_MIN_DTE} and a threatened short-leg delta >= {args.threat_delta:.2f}; no upper-DTE limit.")
-    print(f"Roll: replace both legs into the same new expiry. Reposition: keep the untested leg when |delta| >= {SINGLE_LEG_KEEP_DELTA_MIN:.2f}; if below, adjust it toward {LOW_DELTA_REPLACEMENT_TARGET:.2f}")
-    print(f"Hedge: no pyramiding; close on a daily-close retracement, when an option action is triggered, or after {HEDGE_MAX_HOLD_DAYS} trading bars. Continued upside, or a still-threatened call at the time limit, closes the hedge and repositions the call.")
+    print(f"Long-DTE reposition: DTE > {shared_rules.LONG_REPOSITION_MIN_DTE} and a threatened short-leg delta >= {args.threat_delta:.2f}; no upper-DTE limit.")
+    risk_roll_delta = shared_rules.PARAMETERS.get("risk_roll_delta")
+    if risk_roll_delta is not None:
+        print(f"Risk roll: either leg at |delta| >= {risk_roll_delta:.2f} triggers a roll of both legs to a later monthly expiry, subject to temporary-close precedence.")
+    print(f"Roll: replace both legs into the same new expiry. Reposition: keep the untested leg when |delta| >= {shared_rules.SINGLE_LEG_KEEP_DELTA_MIN:.2f}; if below, adjust it toward {shared_rules.LOW_DELTA_REPLACEMENT_TARGET:.2f}")
+    print(f"Hedge: no pyramiding; close on a daily-close retracement, when an option action is triggered, or after {shared_rules.HEDGE_MAX_HOLD_DAYS} trading bars. Continued upside, or a still-threatened call at the time limit, closes the hedge and repositions the call.")
     print(f"Temporary close: delta >= {args.close_review_delta:.2f} and either a strike breach or rolling realized volatility >= baseline x {args.vol_spike_ratio:.2f}; close both legs at that bar's close, realize PnL, then allow entry on the next eligible bar.")
     print("\nTRADES")
     columns = (

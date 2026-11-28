@@ -1,12 +1,10 @@
 #!/usr/bin/env python3
 """Adaptive Monte Carlo search for short-strangle strategy rules.
 
-Usage: python short_strangle_monte_carlo.py OHLC.csv ITERATIONS
+Usage: python short_strangle_monte_carlo.py OHLC.csv ITERATIONS --ruleset RULES.json
 
-The search optimizes the daily-close estimate of total PnL and peak-to-trough
-drawdown. Its selection score is total PnL minus maximum drawdown, weighting
-both dollar measures equally. Results are comparative estimates, not a promise
-of future performance.
+The selection score subtracts estimated execution costs and maximum daily-close
+drawdown from gross PnL. Each trade ledger row counts as one fill.
 """
 
 from __future__ import annotations
@@ -14,6 +12,7 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import math
 import random
 import tempfile
 from collections import defaultdict
@@ -22,6 +21,8 @@ from types import SimpleNamespace
 
 import short_strangle_backtest as backtest
 import short_strangle_rules as shared_rules
+
+DEFAULT_COST_PER_TRADE = 100.0
 
 
 FLOAT_BOUNDS = {
@@ -34,8 +35,6 @@ FLOAT_BOUNDS = {
     "hedge_min_untested_delta": (0.10, 0.30),
     "hedge_max_untested_delta": (0.25, 0.50),
     "vol_spike_ratio": (0.95, 2.00),
-    "early_reposition_max_delta": (0.30, 0.55),
-    "early_reposition_max_total_delta": (0.25, 0.80),
     "low_delta_trigger": (0.05, 0.18),
     "low_delta_replace_below": (0.12, 0.30),
     "single_leg_keep_delta_min": (0.08, 0.25),
@@ -45,9 +44,7 @@ FLOAT_BOUNDS = {
 INTEGER_BOUNDS = {
     "entry_dte": (35, 60),
     "roll_dte": (10, 28),
-    "early_reposition_min_dte": (17, 29),
     "early_reposition_max_dte": (21, 33),
-    "long_reposition_min_dte": (26, 42),
     "hedge_max_hold_days": (1, 5),
     "vol_window": (20, 45),
 }
@@ -62,8 +59,6 @@ FLOAT_STEPS = {
     "hedge_min_untested_delta": 0.025,
     "hedge_max_untested_delta": 0.03,
     "vol_spike_ratio": 0.12,
-    "early_reposition_max_delta": 0.03,
-    "early_reposition_max_total_delta": 0.04,
     "low_delta_trigger": 0.02,
     "low_delta_replace_below": 0.025,
     "single_leg_keep_delta_min": 0.02,
@@ -73,9 +68,7 @@ FLOAT_STEPS = {
 INTEGER_STEPS = {
     "entry_dte": 4,
     "roll_dte": 2,
-    "early_reposition_min_dte": 2,
     "early_reposition_max_dte": 2,
-    "long_reposition_min_dte": 2,
     "hedge_max_hold_days": 1,
     "vol_window": 4,
     "vol_baseline_window": 8,
@@ -87,15 +80,32 @@ def parse_args() -> argparse.Namespace:
         description="Search nearby short-strangle rulesets against a daily OHLC dataset."
     )
     parser.add_argument("csv", type=Path, help="Daily OHLC CSV from ibkr_historical.py")
-    parser.add_argument("iterations", type=int, help="Number of rulesets to evaluate, including the default seed")
+    parser.add_argument("iterations", type=int, help="Number of rulesets to evaluate, including the starting ruleset")
+    parser.add_argument("--ruleset", type=Path, required=True, help="Starting strategy ruleset JSON")
+    parser.add_argument(
+        "--cost-per-trade", type=float, default=DEFAULT_COST_PER_TRADE,
+        help="Estimated cost per ledger fill in PnL currency units (default: %(default)g)",
+    )
     args = parser.parse_args()
     if args.iterations < 1:
         parser.error("iterations must be at least 1")
+    if not math.isfinite(args.cost_per_trade) or args.cost_per_trade < 0:
+        parser.error("--cost-per-trade must be finite and nonnegative")
     return args
 
 
 def clamp(value: float, bounds: tuple[float, float]) -> float:
     return min(bounds[1], max(bounds[0], value))
+
+
+def align_reposition_windows(parameters: dict) -> None:
+    """Cover every DTE above the roll cutoff with adjacent reposition windows."""
+    early_start = int(parameters["roll_dte"]) + 1
+    early_end = max(early_start, int(parameters["early_reposition_max_dte"]))
+    parameters["early_reposition_min_dte"] = early_start
+    parameters["early_reposition_max_dte"] = early_end
+    # Early includes its upper bound. The shared long rule applies strictly above it.
+    parameters["long_reposition_min_dte"] = early_end
 
 
 def normalize_parameters(parameters: dict, bar_count: int) -> dict:
@@ -115,24 +125,11 @@ def normalize_parameters(parameters: dict, bar_count: int) -> dict:
         (result["vol_window"] + 5, max_baseline),
     ))
 
-    result["roll_dte"] = int(clamp(result["roll_dte"], (10, 28)))
-    result["early_reposition_min_dte"] = max(
-        result["roll_dte"] + 1,
-        int(clamp(result["early_reposition_min_dte"], (17, 29))),
-    )
-    result["early_reposition_max_dte"] = max(
-        result["early_reposition_min_dte"],
-        int(clamp(result["early_reposition_max_dte"], (21, 33))),
-    )
-    result["long_reposition_min_dte"] = max(
-        result["early_reposition_max_dte"] + 1,
-        int(clamp(result["long_reposition_min_dte"], (26, 42))),
-    )
+    align_reposition_windows(result)
 
     result["threat_delta"] = round(max(result["threat_delta"], result["alert_delta"] + 0.02), 2)
     result["close_review_delta"] = round(max(result["close_review_delta"], result["alert_delta"] + 0.05), 2)
     result["hedge_max_call_delta"] = round(max(result["hedge_max_call_delta"], result["alert_delta"] + 0.02), 2)
-    result["early_reposition_max_delta"] = round(max(result["early_reposition_max_delta"], result["alert_delta"] + 0.02), 2)
 
     hedge_min = result["hedge_min_untested_delta"]
     hedge_max = result["hedge_max_untested_delta"]
@@ -280,6 +277,7 @@ def evaluate(
     parameters: dict,
     template: dict,
     temporary_ruleset: Path,
+    cost_per_trade: float,
 ) -> dict:
     candidate_ruleset = {
         "schema_version": template["schema_version"],
@@ -292,25 +290,40 @@ def evaluate(
     trades, total_pnl, _ = backtest.run_backtest(bars, args)
     curve = marked_pnl_curve(bars, trades, args)
     drawdown = max_drawdown(curve)
+    trade_count = len(trades)
+    trade_cost = trade_count * cost_per_trade
+    net_pnl = total_pnl - trade_cost
     return {
         "total_pnl": total_pnl,
+        "net_pnl": net_pnl,
         "max_drawdown": drawdown,
-        "score": total_pnl - drawdown,
-        "trades": len(trades),
+        "score": net_pnl - drawdown,
+        "trades": trade_count,
+        "trade_cost": trade_cost,
         "candidate": candidate_ruleset,
     }
+
+
+def result_rank(result: dict) -> tuple[float, int]:
+    return result["score"], -result["trades"]
 
 
 def main() -> int:
     cli = parse_args()
     csv_path = cli.csv.expanduser().resolve()
     bars = backtest.read_bars(csv_path)
-    if len(bars) < 62:
-        raise SystemExit("The dataset needs at least 62 daily bars for the default volatility windows.")
+    starting_path = cli.ruleset.expanduser().resolve()
+    base_ruleset = shared_rules.load_ruleset(starting_path)
+    base_parameters = base_ruleset["parameters"]
+    minimum_bars = max(27, base_parameters["vol_window"] + 2, base_parameters["vol_baseline_window"] + 2)
+    if len(bars) < minimum_bars:
+        raise SystemExit(f"The dataset needs at least {minimum_bars} daily bars for this search.")
 
-    base_ruleset = shared_rules.load_ruleset(shared_rules.DEFAULT_RULESET_PATH)
-    base_parameters = copy.deepcopy(base_ruleset["parameters"])
     output_path = csv_path.with_name(f"{csv_path.stem}_best_rules.json")
+    if output_path.resolve() == starting_path:
+        output_path = csv_path.with_name(f"{csv_path.stem}_refined_rules.json")
+    print(f"Starting ruleset: {starting_path}")
+    print(f"Estimated cost per trade row: {cli.cost_per_trade:,.2f}")
     rng = random.Random(1729)
 
     best = None
@@ -323,17 +336,22 @@ def main() -> int:
 
     with tempfile.TemporaryDirectory(prefix="short_strangle_mc_") as temporary_directory:
         temporary_ruleset = Path(temporary_directory) / "candidate_rules.json"
-        initial_parameters = normalize_parameters(base_parameters, len(bars))
+        initial_parameters = base_parameters.copy()
+        align_reposition_windows(initial_parameters)
+        if initial_parameters != base_parameters:
+            early_start = initial_parameters["early_reposition_min_dte"]
+            early_end = initial_parameters["early_reposition_max_dte"]
+            print(f"Aligned starting DTE windows: early {early_start}–{early_end}, long {early_end + 1}+.")
         seen.add(fingerprint(initial_parameters))
-        best = evaluate(csv_path, bars, initial_parameters, base_ruleset, temporary_ruleset)
+        best = evaluate(csv_path, bars, initial_parameters, base_ruleset, temporary_ruleset, cli.cost_per_trade)
         best["parameters"] = initial_parameters
         best_pnl_result = best
         lowest_drawdown_result = best
         elite.append(best)
         print(
-            f"Evaluation 1/{cli.iterations} (default seed): "
+            f"Evaluation 1/{cli.iterations} (starting ruleset): "
             f"PnL {best['total_pnl']:,.2f}, max drawdown {best['max_drawdown']:,.2f}, "
-            f"score {best['score']:,.2f}"
+            f"trade rows {best['trades']}, score {best['score']:,.2f}"
         )
 
         for iteration in range(2, cli.iterations + 1):
@@ -355,19 +373,19 @@ def main() -> int:
                     raise RuntimeError("Could not generate a new ruleset candidate.")
                 seen.add(key)
 
-            result = evaluate(csv_path, bars, candidate, base_ruleset, temporary_ruleset)
+            result = evaluate(csv_path, bars, candidate, base_ruleset, temporary_ruleset, cli.cost_per_trade)
             result["parameters"] = candidate
             if result["total_pnl"] > best_pnl_result["total_pnl"]:
                 best_pnl_result = result
             if result["max_drawdown"] < lowest_drawdown_result["max_drawdown"]:
                 lowest_drawdown_result = result
 
-            if result["score"] > best["score"]:
+            if result_rank(result) > result_rank(best):
                 best = result
                 stagnation = 0
                 radius = max(0.55, radius * 0.93)
                 elite.append(result)
-                elite.sort(key=lambda item: item["score"], reverse=True)
+                elite.sort(key=result_rank, reverse=True)
                 elite = elite[:5]
             else:
                 stagnation += 1
@@ -378,7 +396,8 @@ def main() -> int:
             if iteration % report_every == 0 or iteration == cli.iterations:
                 print(
                     f"Evaluation {iteration}/{cli.iterations}: best score {best['score']:,.2f} "
-                    f"(PnL {best['total_pnl']:,.2f}, max drawdown {best['max_drawdown']:,.2f})"
+                    f"(net PnL {best['net_pnl']:,.2f}, max drawdown {best['max_drawdown']:,.2f}, "
+                    f"trade rows {best['trades']})"
                 )
 
     output_ruleset = copy.deepcopy(best["candidate"])
@@ -386,20 +405,26 @@ def main() -> int:
     output_ruleset["optimization_result"] = {
         "dataset": csv_path.name,
         "evaluations": cli.iterations,
-        "objective": "maximize total PnL minus maximum daily-close drawdown",
+        "starting_ruleset": starting_path.name,
+        "objective": "maximize gross PnL minus estimated trade costs and gross maximum daily-close drawdown",
         "total_pnl": round(best["total_pnl"], 2),
+        "net_pnl": round(best["net_pnl"], 2),
         "max_drawdown": round(best["max_drawdown"], 2),
         "score": round(best["score"], 2),
         "trade_rows": best["trades"],
+        "cost_per_trade": cli.cost_per_trade,
+        "estimated_trade_cost": round(best["trade_cost"], 2),
     }
     output_path.write_text(json.dumps(output_ruleset, indent=2) + "\n", encoding="utf-8")
 
     print("\nBEST RULESET")
-    print(f"Total PnL:       {best['total_pnl']:,.2f}")
-    print(f"Max drawdown:    {best['max_drawdown']:,.2f}")
-    print(f"Selection score: {best['score']:,.2f}  (total PnL - max drawdown)")
+    print(f"Gross PnL:       {best['total_pnl']:,.2f}")
+    print(f"Estimated costs: {best['trade_cost']:,.2f}")
+    print(f"Net PnL:         {best['net_pnl']:,.2f}")
+    print(f"Gross max drawdown: {best['max_drawdown']:,.2f}")
+    print(f"Selection score: {best['score']:,.2f}  (net PnL - gross max drawdown)")
     print(f"Trade rows:      {best['trades']}")
-    print(f"Best PnL seen:   {best_pnl_result['total_pnl']:,.2f}")
+    print(f"Best gross PnL:  {best_pnl_result['total_pnl']:,.2f}")
     print(f"Lowest drawdown: {lowest_drawdown_result['max_drawdown']:,.2f}")
     print(f"Ruleset saved:   {output_path}")
     return 0

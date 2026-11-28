@@ -19,7 +19,8 @@ import copy
 import math
 import os
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Iterable
 
@@ -28,28 +29,7 @@ asyncio.set_event_loop(asyncio.new_event_loop())
 from ib_insync import IB, Option, Stock  # noqa: E402
 import short_strangle_rules as shared_rules
 from short_strangle_rules import (
-    ALERT_DELTA,
-    CLOSE_REVIEW_DELTA,
-    ENTRY_DELTA,
-    HEDGE_MAX_CALL_DELTA,
-    LOW_DELTA_REPLACE_BELOW,
-    LOW_DELTA_TRIGGER,
-    LONG_REPOSITION_MIN_DTE,
-    REPLACEMENT_DELTA,
-    EARLY_REPOSITION_MAX_DTE,
-    EARLY_REPOSITION_MIN_DTE,
-    EARLY_REPOSITION_MAX_DELTA,
-    EARLY_REPOSITION_MAX_TOTAL_DELTA,
-    HEDGE_MIN_UNTESTED_DELTA,
-    HEDGE_MAX_UNTESTED_DELTA,
-    SINGLE_LEG_KEEP_DELTA_MIN,
-    LOW_DELTA_REPLACEMENT_TARGET,
-    ROLL_DTE,
-    THREAT_DELTA,
-    VOL_SPIKE_RATIO,
-    RULESET_PATH,
     configure_ruleset,
-    load_ruleset,
     classify_position,
     is_monthly_expiry,
 )
@@ -65,23 +45,18 @@ DEFAULT_CURRENCY = os.getenv("IB_OPTION_CURRENCY", "USD")
 # last available quote/model values after the regular session has closed.
 DEFAULT_MARKET_DATA_TYPE = int(os.getenv("IB_MARKET_DATA_TYPE", "4"))
 DEFAULT_WAIT = float(os.getenv("IB_STRANGLE_WAIT", "8"))
-DEFAULT_TARGET_DELTA = float(os.getenv("IB_STRANGLE_TARGET_DELTA", str(REPLACEMENT_DELTA)))
-DEFAULT_THREAT_DELTA = float(os.getenv("IB_STRANGLE_THREAT_DELTA", str(THREAT_DELTA)))
-DEFAULT_CLOSE_DELTA = float(os.getenv("IB_STRANGLE_CLOSE_DELTA", str(CLOSE_REVIEW_DELTA)))
-DEFAULT_VOL_RATIO = float(os.getenv("IB_STRANGLE_VOL_RATIO", str(VOL_SPIKE_RATIO)))
-DEFAULT_HEDGE_MAX_CALL_DELTA = float(os.getenv("IB_STRANGLE_HEDGE_MAX_CALL_DELTA", str(HEDGE_MAX_CALL_DELTA)))
+CHAIN_QUOTE_BATCH_SIZE = 40
 RULE_CONSTANT_NAMES = (
     "ALERT_DELTA", "CLOSE_REVIEW_DELTA", "ENTRY_DELTA", "HEDGE_MAX_CALL_DELTA",
     "LOW_DELTA_REPLACE_BELOW", "LOW_DELTA_TRIGGER",
     "LONG_REPOSITION_MIN_DTE", "REPLACEMENT_DELTA", "EARLY_REPOSITION_MAX_DTE",
-    "EARLY_REPOSITION_MIN_DTE", "EARLY_REPOSITION_MAX_DELTA",
-    "EARLY_REPOSITION_MAX_TOTAL_DELTA", "HEDGE_MIN_UNTESTED_DELTA",
+    "EARLY_REPOSITION_MIN_DTE", "HEDGE_MIN_UNTESTED_DELTA",
     "HEDGE_MAX_UNTESTED_DELTA", "ROLL_DTE", "THREAT_DELTA", "VOL_SPIKE_RATIO",
     "SINGLE_LEG_KEEP_DELTA_MIN", "LOW_DELTA_REPLACEMENT_TARGET",
 )
 
 
-def activate_ruleset(path: str) -> dict:
+def activate_ruleset(path: Path) -> dict:
     selected = configure_ruleset(path)
     for name in RULE_CONSTANT_NAMES:
         globals()[name] = getattr(shared_rules, name)
@@ -129,6 +104,7 @@ class ChainQuote:
     implied_volatility: float | None
     mid_price: float | None = None
     quote_price: float | None = None
+    delta_estimated: bool = False
 
     @property
     def abs_delta(self) -> float | None:
@@ -185,14 +161,10 @@ def parse_expiry(value: str) -> date:
 
 
 def parse_args() -> argparse.Namespace:
-    selection = argparse.ArgumentParser(add_help=False)
-    selection.add_argument("--ruleset", default=str(RULESET_PATH))
-    selection_args, _ = selection.parse_known_args()
-    parameters = load_ruleset(selection_args.ruleset)["parameters"]
     parser = argparse.ArgumentParser(
         description="Read-only IBKR short-strangle spot-check for portfolio option positions."
     )
-    parser.add_argument("--ruleset", required=True,
+    parser.add_argument("--ruleset", type=Path, required=True,
                         help="Path to the ruleset JSON to use (required)")
     parser.add_argument("--symbol", help="Only inspect this underlying; default is all portfolio underlyings")
     parser.add_argument("--host", default=DEFAULT_HOST)
@@ -204,17 +176,34 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--market-data-type", type=int, choices=(1, 2, 3, 4), default=DEFAULT_MARKET_DATA_TYPE,
                         help="1 live, 2 frozen, 3 delayed, 4 delayed-frozen (default: %(default)s)")
     parser.add_argument("--wait", type=float, default=DEFAULT_WAIT, help="Seconds to wait for each model quote")
-    parser.add_argument("--target-delta", type=float, default=float(os.getenv("IB_STRANGLE_TARGET_DELTA", str(parameters["replacement_delta"]))))
-    parser.add_argument("--threat-delta", type=float, default=float(os.getenv("IB_STRANGLE_THREAT_DELTA", str(parameters["threat_delta"]))))
-    parser.add_argument("--close-delta", type=float, default=float(os.getenv("IB_STRANGLE_CLOSE_DELTA", str(parameters["close_review_delta"]))))
-    parser.add_argument("--vol-spike-ratio", type=float, default=float(os.getenv("IB_STRANGLE_VOL_RATIO", str(parameters["vol_spike_ratio"]))),
+    parser.add_argument("--target-delta", type=float)
+    parser.add_argument("--threat-delta", type=float)
+    parser.add_argument("--close-delta", type=float)
+    parser.add_argument("--vol-spike-ratio", type=float,
                         help="IV/HV ratio treated as a volatility spike")
-    parser.add_argument("--hedge-max-call-delta", type=float, default=float(os.getenv("IB_STRANGLE_HEDGE_MAX_CALL_DELTA", str(parameters["hedge_max_call_delta"]))),
-                        help="Upper call delta for the HEDGE alternative (default: %(default)s)")
+    parser.add_argument("--hedge-max-call-delta", type=float,
+                        help="Upper call delta for the HEDGE alternative")
     parser.add_argument("--risk-free-rate", type=float, default=0.05,
                         help="Annualized rate used only for the outside-hours fallback model")
     args = parser.parse_args()
-    activate_ruleset(args.ruleset)
+    try:
+        args.ruleset = args.ruleset.expanduser().resolve()
+        parameters = activate_ruleset(args.ruleset)["parameters"]
+    except (OSError, ValueError, RuntimeError) as exc:
+        parser.error(f"could not load ruleset {args.ruleset}: {exc}")
+    for destination, env_var, parameter in (
+        ("target_delta", "IB_STRANGLE_TARGET_DELTA", "replacement_delta"),
+        ("threat_delta", "IB_STRANGLE_THREAT_DELTA", "threat_delta"),
+        ("close_delta", "IB_STRANGLE_CLOSE_DELTA", "close_review_delta"),
+        ("vol_spike_ratio", "IB_STRANGLE_VOL_RATIO", "vol_spike_ratio"),
+        ("hedge_max_call_delta", "IB_STRANGLE_HEDGE_MAX_CALL_DELTA", "hedge_max_call_delta"),
+    ):
+        if getattr(args, destination) is None:
+            value = os.environ.get(env_var, parameters[parameter])
+            try:
+                setattr(args, destination, float(value))
+            except ValueError:
+                parser.error(f"{env_var} must be a number")
     return args
 
 
@@ -283,7 +272,7 @@ def available_greeks(ticker: object) -> object | None:
     """Return the best Greeks snapshot available from live or frozen ticks."""
     for name in ("modelGreeks", "lastGreeks", "bidGreeks", "askGreeks"):
         greeks = getattr(ticker, name, None)
-        if greeks is not None:
+        if greeks is not None and valid_number(getattr(greeks, "delta", None)) and abs(float(greeks.delta)) <= 1:
             return greeks
     return None
 
@@ -410,43 +399,36 @@ def actual_contracts(ib: IB, symbol: str, expiry: str, exchange: str, currency: 
         return []
     template = Option(symbol, expiry, 0, "", exchange, currency=currency)
     details = ib.reqContractDetails(template)
-    return [detail.contract for detail in details if getattr(detail.contract, "conId", 0)]
-
-
-def nearby_contracts(contracts: Iterable[object], spot: float | None, limit_per_side: int = 80) -> list[object]:
-    """Keep model requests bounded while retaining strikes around spot."""
-    contracts = list(contracts)
-    if spot is None:
-        return contracts[: limit_per_side * 2]
-    selected = []
-    for right in ("P", "C"):
-        side = [contract for contract in contracts if getattr(contract, "right", "").upper() == right]
-        side.sort(key=lambda contract: abs(float(contract.strike) - spot))
-        selected.extend(side[:limit_per_side])
-    return selected
+    unique = {detail.contract.conId: detail.contract for detail in details if getattr(detail.contract, "conId", 0)}
+    return list(unique.values())
 
 
 def chain_quotes(ib: IB, contracts: list[object], wait: float, exchange: str,
                  spot: float | None, historical_vol: float | None,
                  risk_free_rate: float) -> list[ChainQuote]:
-    """Request nearby chain Greeks concurrently and wait once for the batch."""
-    requested = []
-    for contract in contracts:
-        market = market_contract(contract, exchange)
-        try:
-            qualified = ib.qualifyContracts(market)
-            market = qualified[0] if qualified else market
-        except Exception:
-            pass
-        requested.append(market)
-    tickers = [ib.reqMktData(contract, "100,101,104,106", False, False) for contract in requested]
-    elapsed = 0.0
+    """Quote every listed strike in bounded batches."""
+    quotes = []
+    for start in range(0, len(contracts), CHAIN_QUOTE_BATCH_SIZE):
+        batch = contracts[start:start + CHAIN_QUOTE_BATCH_SIZE]
+        quotes.extend(quote_chain_batch(ib, batch, wait, exchange, spot, historical_vol, risk_free_rate))
+    return quotes
+
+
+def quote_chain_batch(ib: IB, contracts: list[object], wait: float, exchange: str,
+                      spot: float | None, historical_vol: float | None,
+                      risk_free_rate: float) -> list[ChainQuote]:
+    subscriptions = []
     try:
-        while elapsed < wait and not all(available_greeks(ticker) is not None for ticker in tickers):
+        for contract in contracts:
+            market = market_contract(contract, exchange)
+            # Contract details already identify the listed option by conId.
+            subscriptions.append((market, ib.reqMktData(market, "100,101,104,106", False, False)))
+        elapsed = 0.0
+        while elapsed < wait and not all(available_greeks(ticker) is not None for _, ticker in subscriptions):
             ib.sleep(0.25)
             elapsed += 0.25
         quotes = []
-        for contract, ticker in zip(requested, tickers):
+        for contract, ticker in subscriptions:
             greeks = available_greeks(ticker)
             delta = float(greeks.delta) if greeks is not None and valid_number(greeks.delta) else estimated_delta(
                 contract, spot, historical_vol, risk_free_rate
@@ -465,10 +447,11 @@ def chain_quotes(ib: IB, contracts: list[object], wait: float, exchange: str,
                 implied_volatility=implied_volatility,
                 mid_price=bid_ask_mid(ticker),
                 quote_price=next((float(v) for v in ticker_values(ticker) if valid_number(v) and float(v) >= 0), None),
+                delta_estimated=greeks is None and delta is not None,
             ))
         return quotes
     finally:
-        for contract in requested:
+        for contract, _ in subscriptions:
             ib.cancelMktData(contract)
 
 
@@ -531,7 +514,7 @@ def is_volatility_spike(legs: Iterable[Leg], historical_vol: float | None, ratio
 
 def decision(legs: dict[str, Leg], spot: float | None, historical_vol: float | None,
              vol_ratio: float, threat_delta: float, close_delta: float,
-             hedge_max_call_delta: float = DEFAULT_HEDGE_MAX_CALL_DELTA):
+             hedge_max_call_delta: float | None = None):
     put = legs.get("P")
     call = legs.get("C")
     result = classify_position(
@@ -553,6 +536,8 @@ def decision(legs: dict[str, Leg], spot: float | None, historical_vol: float | N
 
 
 def print_rules(args: argparse.Namespace) -> None:
+    risk_delta = shared_rules.PARAMETERS.get("risk_reposition_delta")
+    risk_roll_delta = shared_rules.PARAMETERS.get("risk_roll_delta")
     print_block("RULES", [
         "Short-strangle spot check: read-only portfolio and option-chain review",
         f"Ruleset: {args.ruleset}",
@@ -560,14 +545,28 @@ def print_rules(args: argparse.Namespace) -> None:
         "Existing nonmonthly option legs: roll both legs to the next monthly expiration unless temporary-close review takes priority",
         f"Replacement strikes: absolute delta <= {args.target_delta:.2f} (default target)",
         f"DTE > {LONG_REPOSITION_MIN_DTE}: reposition a threatened leg at delta >= {args.threat_delta:.2f}",
-        f"DTE {EARLY_REPOSITION_MAX_DTE + 1}-{LONG_REPOSITION_MIN_DTE}: HOLD unless a higher-priority risk rule applies",
-        f"DTE {EARLY_REPOSITION_MIN_DTE}-{EARLY_REPOSITION_MAX_DTE}: reposition when threatened-leg delta >= {ALERT_DELTA:.2f} and < {EARLY_REPOSITION_MAX_DELTA:.2f}, with combined absolute delta < {EARLY_REPOSITION_MAX_TOTAL_DELTA:.2f}",
         *(
-            [f"DTE {ROLL_DTE + 1}-{EARLY_REPOSITION_MIN_DTE - 1}: HOLD unless temporary-close review, HEDGE, or low-delta tightening applies"]
+            [f"DTE {EARLY_REPOSITION_MAX_DTE + 1}-{LONG_REPOSITION_MIN_DTE}: no standard early or long reposition rule"]
+            if EARLY_REPOSITION_MAX_DTE < LONG_REPOSITION_MIN_DTE
+            else []
+        ),
+        f"DTE {EARLY_REPOSITION_MIN_DTE}-{EARLY_REPOSITION_MAX_DTE}: reposition when a short leg reaches |delta| >= {ALERT_DELTA:.2f}",
+        *(
+            [f"DTE {ROLL_DTE + 1}-{EARLY_REPOSITION_MIN_DTE - 1}: no standard early reposition rule"]
             if ROLL_DTE < EARLY_REPOSITION_MIN_DTE - 1
             else []
         ),
         f"DTE {ROLL_DTE} or less: roll both legs into the same new expiration before temporary-close review",
+        *(
+            [f"Risk roll: either leg at |delta| >= {risk_roll_delta:.2f} triggers a roll of both legs to a later monthly expiry."]
+            if risk_roll_delta is not None
+            else []
+        ),
+        *(
+            [f"Risk reposition: |delta| >= {risk_delta:.2f} at any DTE above {ROLL_DTE}. Roll inside the roll window."]
+            if risk_delta is not None
+            else []
+        ),
         f"REPOSITION: keep the untested leg unchanged when |delta| >= {SINGLE_LEG_KEEP_DELTA_MIN:.2f}; if below, reposition it too toward {LOW_DELTA_REPLACEMENT_TARGET:.2f}",
         f"Low-delta tightening: if both legs are < {ALERT_DELTA:.2f} and one is < {LOW_DELTA_TRIGGER:.2f}, reposition legs < {LOW_DELTA_REPLACE_BELOW:.2f} toward {LOW_DELTA_REPLACEMENT_TARGET:.2f} delta",
         f"HEDGE: call delta > {ALERT_DELTA:.2f} and <= {args.hedge_max_call_delta:.2f}, untested put delta >= {HEDGE_MIN_UNTESTED_DELTA:.2f} and <= {HEDGE_MAX_UNTESTED_DELTA:.2f}, and no IV spike; buy stock to offset the call",
@@ -686,11 +685,16 @@ def print_group(
         spot = next((leg.underlying_price for leg in legs.values() if leg.underlying_price is not None), None)
     replacement_by_right = {right: None for right in rights_to_replace}
     replacement_expiry_by_right: dict[str, str | None] = {right: None for right in rights_to_replace}
+    contracts_by_expiry = {}
+    replacement_quotes_by_right = {}
     shared_roll_expiry = None
     if action == "ROLL":
         latest_current_expiry = max(leg.expiry for leg in legs.values())
+        target_expiry = None
+        if "risk_roll_delta" in shared_rules.PARAMETERS:
+            target_expiry = (date.today() + timedelta(days=shared_rules.ENTRY_DTE)).strftime("%Y%m%d")
         shared_roll_expiry = next_later_expiry(
-            ib, symbol, latest_current_expiry, args.exchange, args.currency
+            ib, symbol, latest_current_expiry, args.exchange, args.currency, target_expiry=target_expiry
         )
     for right in rights_to_replace:
         leg_expiry = legs[right].expiry
@@ -700,10 +704,16 @@ def print_group(
         if not replacement_expiry:
             continue
         replacement_expiry_by_right[right] = replacement_expiry
-        contracts = nearby_contracts(
-            actual_contracts(ib, symbol, replacement_expiry, args.exchange, args.currency), spot
-        )
+        if replacement_expiry not in contracts_by_expiry:
+            contracts_by_expiry[replacement_expiry] = actual_contracts(
+                ib, symbol, replacement_expiry, args.exchange, args.currency
+            )
+        contracts = [
+            contract for contract in contracts_by_expiry[replacement_expiry]
+            if getattr(contract, "right", "").upper() == right
+        ]
         quotes = chain_quotes(ib, contracts, args.wait, args.exchange, spot, historical_vol, args.risk_free_rate)
+        replacement_quotes_by_right[right] = quotes
         target_delta = (
             LOW_DELTA_REPLACEMENT_TARGET
             if abs(legs[right].delta) < SINGLE_LEG_KEEP_DELTA_MIN
@@ -737,11 +747,24 @@ def print_group(
             if replacement is not None:
                 replacement_delta = signed_short_delta(legs[right], replacement.delta)
                 suggestion = f"Suggested {right}: {float(replacement.contract.strike):g} ({replacement_expiry_by_right[right]}, delta {replacement_delta:+.3f})"
+                if replacement.delta_estimated:
+                    suggestion += " [estimated delta]"
                 replacement_theta = f"{replacement.theta:.4f}" if replacement.theta is not None else "n/a"
                 suggestion += f", theta/day {replacement_theta}"
                 action_lines.append(suggestion)
             else:
-                action_lines.append(f"Suggested {right}: unavailable (no chain contract at or below |delta| {target_delta:.2f})")
+                quotes = replacement_quotes_by_right.get(right, [])
+                deltas = [quote.abs_delta for quote in quotes if quote.abs_delta is not None]
+                if not replacement_expiry_by_right[right]:
+                    detail = "no eligible monthly expiry"
+                elif not quotes:
+                    detail = "IBKR returned no listed contracts for this expiry and side"
+                elif not deltas:
+                    detail = f"no usable deltas for {len(quotes)} listed contracts"
+                else:
+                    detail = (f"no |delta| <= {target_delta:.2f} among {len(deltas)} usable deltas "
+                              f"across {len(quotes)} listed contracts; lowest |delta| {min(deltas):.3f}")
+                action_lines.append(f"Suggested {right}: unavailable ({detail})")
     elif action == "HEDGE":
         call = legs["C"]
         multiplier = int(getattr(call.contract, "multiplier", 100) or 100)
@@ -844,7 +867,8 @@ def print_group(
     print_block("COST", cost_lines)
 
 
-def next_later_expiry(ib: IB, symbol: str, expiry: str, exchange: str, currency: str) -> str | None:
+def next_later_expiry(ib: IB, symbol: str, expiry: str, exchange: str, currency: str,
+                      *, target_expiry: str | None = None) -> str | None:
     underlying = Stock(symbol, "SMART", currency)
     qualified = ib.qualifyContracts(underlying)
     if not qualified:
@@ -856,7 +880,7 @@ def next_later_expiry(ib: IB, symbol: str, expiry: str, exchange: str, currency:
         for exp in definition.expirations
         if is_monthly_expiry(normalize_expiry(exp))
     })
-    return next((exp for exp in expiries if exp > expiry), None)
+    return next((exp for exp in expiries if exp > expiry and (target_expiry is None or exp >= target_expiry)), None)
 
 
 def main() -> int:

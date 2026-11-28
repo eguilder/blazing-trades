@@ -15,29 +15,38 @@
 <details id="rules-summary" class="bar" hidden><summary>Edit strategy rules</summary><p class="muted">Change any parameter below, then run the backtest again to apply it.</p><p id="rule-distinction" class="muted"></p><div id="rules-editor" class="rule-editor"></div><button id="save-rules" type="button">Download customized ruleset JSON</button><ul id="rules-list"></ul></details>
 <div id="summary" class="bar stats" hidden></div>
 <nav class="tabs"><button class="tab active" data-view="chart-view">Charts</button><button class="tab" data-view="table-view">Trades table</button></nav>
-<section id="chart-view" class="panel view active"><div id="trades-chart"></div><div id="price-timeframe-controls" class="chart-tools"><button type="button" data-range="1M">1M</button><button type="button" data-range="3M">3M</button><button type="button" data-range="6M">6M</button><button type="button" data-range="1Y">1Y</button><button type="button" data-range="All">All</button></div><div id="price-chart"></div></section><section id="table-view" class="panel view"><div class="table-wrap"><table><thead><tr><th>Date</th><th>Action</th><th>Leg</th><th>Expiry</th><th>Strike</th><th>Delta</th><th>TDelta</th><th>Price</th><th>Spot</th><th>CashFlow</th><th>Position PnL</th><th>Total PnL</th><th>Note</th></tr></thead><tbody id="rows"></tbody></table></div></section>
+<section id="chart-view" class="panel view active"><div id="trades-chart"></div><div id="price-timeframe-controls" class="chart-tools"><button type="button" data-range="1M">1M</button><button type="button" data-range="3M">3M</button><button type="button" data-range="6M">6M</button><button type="button" data-range="1Y">1Y</button><button type="button" data-range="All">All</button></div><div id="price-chart"></div></section><section id="table-view" class="panel view"><div class="table-wrap"><table><thead><tr><th>Date</th><th>Action</th><th>Leg</th><th>Expiry</th><th>Strike</th><th>Delta</th><th>TDelta</th><th>Price</th><th>Spot</th><th>CashFlow</th><th>Position PnL</th><th>Total PnL</th><th>Note</th></tr></thead><tbody id="rows"></tbody></table></div>
+  <section id="active-days" aria-labelledby="active-days-title" hidden>
+    <h2 id="active-days-title">Most Active Days</h2>
+    <p class="muted">Non-exit ledger action rows</p>
+    <ul id="active-days-list"></ul>
+  </section>
+</section>
 <script>
 let RULESET=null, RULESET_EDITED=false, ENTRY_DTE, ENTRY_DELTA, REPLACEMENT_DELTA, ALERT_DELTA, THREAT_DELTA,
   CLOSE_REVIEW_DELTA, HEDGE_MAX_CALL_DELTA, HEDGE_MIN_UNTESTED_DELTA, HEDGE_MAX_HOLD_DAYS,
   HEDGE_MAX_UNTESTED_DELTA, VOL_SPIKE_RATIO, ROLL_DTE,
   EARLY_REPOSITION_MIN_DTE, EARLY_REPOSITION_MAX_DTE, LONG_REPOSITION_MIN_DTE,
-  LONG_REPOSITION_DELTA, EARLY_REPOSITION_MAX_DELTA,
-  EARLY_REPOSITION_MAX_TOTAL_DELTA, LOW_DELTA_TRIGGER, LOW_DELTA_REPLACE_BELOW,
+  LONG_REPOSITION_DELTA, LOW_DELTA_TRIGGER, LOW_DELTA_REPLACE_BELOW,
   VOL_WINDOW, VOL_BASELINE_WINDOW, CONTRACT_MULTIPLIER, SHARES_PER_CONTRACT,
   SINGLE_LEG_KEEP_DELTA_MIN, LOW_DELTA_REPLACEMENT_TARGET;
 const $=id=>document.getElementById(id),cdf=x=>.5*(1+erf(x/Math.SQRT2));function erf(x){const s=Math.sign(x),a=Math.abs(x),t=1/(1+.3275911*a);return s*(1-(((((1.061405429*t-1.453152027)*t)+1.421413741)*t-.284496736)*t+.254829592)*t*Math.exp(-a*a))}
-const REQUIRED_RULES = ['entry_dte','entry_delta','replacement_delta','alert_delta','threat_delta','close_review_delta','hedge_max_call_delta','hedge_min_untested_delta','hedge_max_untested_delta','hedge_max_hold_days','vol_spike_ratio','roll_dte','early_reposition_min_dte','early_reposition_max_dte','long_reposition_min_dte','early_reposition_max_delta','early_reposition_max_total_delta','low_delta_trigger','low_delta_replace_below','vol_window','vol_baseline_window','contract_multiplier','shares_per_contract','single_leg_keep_delta_min','low_delta_replacement_target'];
+const REQUIRED_RULES = ['entry_dte','entry_delta','replacement_delta','alert_delta','threat_delta','close_review_delta','hedge_max_call_delta','hedge_min_untested_delta','hedge_max_untested_delta','hedge_max_hold_days','vol_spike_ratio','roll_dte','early_reposition_min_dte','early_reposition_max_dte','long_reposition_min_dte','low_delta_trigger','low_delta_replace_below','vol_window','vol_baseline_window','contract_multiplier','shares_per_contract','single_leg_keep_delta_min','low_delta_replacement_target'];
 const INTEGER_RULES = new Set(['entry_dte','hedge_max_hold_days','roll_dte','early_reposition_min_dte','early_reposition_max_dte','long_reposition_min_dte','vol_window','vol_baseline_window','contract_multiplier','shares_per_contract']);
-const RULE_LABELS = {entry_dte:'Entry duration (DTE)',entry_delta:'Entry target absolute delta',replacement_delta:'Replacement target absolute delta',alert_delta:'General action alert delta',threat_delta:'Long-DTE reposition threshold',close_review_delta:'Temporary-close delta',hedge_max_call_delta:'Hedge maximum call delta',hedge_min_untested_delta:'Hedge minimum untested-leg delta',hedge_max_untested_delta:'Hedge maximum untested-leg delta',hedge_max_hold_days:'Maximum hedge holding period (trading bars)',vol_spike_ratio:'Volatility spike ratio',roll_dte:'Roll DTE threshold',early_reposition_min_dte:'Early reposition minimum DTE',early_reposition_max_dte:'Early reposition maximum DTE',long_reposition_min_dte:'Long reposition applies above DTE',early_reposition_max_delta:'Early reposition maximum delta',early_reposition_max_total_delta:'Early reposition maximum combined absolute delta',low_delta_trigger:'Low-delta reposition trigger',low_delta_replace_below:'Replace legs below this delta',vol_window:'Rolling volatility window (days)',vol_baseline_window:'Volatility baseline window (days)',contract_multiplier:'Option contract multiplier',shares_per_contract:'Shares per option contract',single_leg_keep_delta_min:'Minimum untested-leg absolute delta to keep unchanged',low_delta_replacement_target:'Replacement target for legs below the single-leg floor'};
+const RULE_LABELS = {entry_dte:'Entry duration (DTE)',entry_delta:'Entry target absolute delta',replacement_delta:'Replacement target absolute delta',alert_delta:'General action alert delta',threat_delta:'Long-DTE reposition threshold',close_review_delta:'Temporary-close delta',hedge_max_call_delta:'Hedge maximum call delta',hedge_min_untested_delta:'Hedge minimum untested-leg delta',hedge_max_untested_delta:'Hedge maximum untested-leg delta',hedge_max_hold_days:'Maximum hedge holding period (trading bars)',vol_spike_ratio:'Volatility spike ratio',roll_dte:'Roll DTE threshold',early_reposition_min_dte:'Early reposition minimum DTE',early_reposition_max_dte:'Early reposition maximum DTE',long_reposition_min_dte:'Long reposition applies above DTE',low_delta_trigger:'Low-delta reposition trigger',low_delta_replace_below:'Replace legs below this delta',vol_window:'Rolling volatility window (days)',vol_baseline_window:'Volatility baseline window (days)',contract_multiplier:'Option contract multiplier',shares_per_contract:'Shares per option contract',single_leg_keep_delta_min:'Minimum untested-leg absolute delta to keep unchanged',low_delta_replacement_target:'Replacement target for legs below the single-leg floor'};
+RULE_LABELS.risk_reposition_delta = 'Risk reposition delta';
+RULE_LABELS.risk_roll_delta = 'Risk roll delta';
 const RULE_GROUPS = [
   {title:'Entry rules', keys:['entry_dte','entry_delta']},
-  {title:'Alert levels', keys:['alert_delta','threat_delta','close_review_delta','roll_dte']},
-  {title:'Reposition rules', keys:['early_reposition_min_dte','early_reposition_max_dte','early_reposition_max_delta','early_reposition_max_total_delta','long_reposition_min_dte','low_delta_trigger','single_leg_keep_delta_min']},
+  {title:'Alert levels', keys:['alert_delta','threat_delta','risk_reposition_delta','risk_roll_delta','close_review_delta','roll_dte']},
+  {title:'Reposition rules', keys:['early_reposition_min_dte','early_reposition_max_dte','long_reposition_min_dte','low_delta_trigger','single_leg_keep_delta_min']},
   {title:'Replacement rules', keys:['replacement_delta','low_delta_replace_below','low_delta_replacement_target']},
   {title:'Hedge rules', keys:['hedge_max_call_delta','hedge_min_untested_delta','hedge_max_untested_delta','hedge_max_hold_days']},
   {title:'Volatility parameters', keys:['vol_window','vol_baseline_window','vol_spike_ratio']},
 ];
 const RULE_INFO = {
+  risk_reposition_delta:'Absolute delta that triggers a reposition above the roll cutoff. Inside the roll window it triggers a full roll.',
+  risk_roll_delta:'Absolute delta on either leg that triggers a roll of both legs to a later monthly expiry.',
   entry_dte:'Target days to expiration for a new strangle. The backtest selects the first standard monthly expiry on or after this target.',
   entry_delta:'Target absolute option delta for each short leg when opening a new strangle.',
   alert_delta:'General short-leg absolute-delta alert used by the roll, hedge eligibility, early reposition, and low-delta rules.',
@@ -46,8 +55,6 @@ const RULE_INFO = {
   roll_dte:'At or below this DTE, a threatened position is fully rolled; both legs move together to a new monthly expiry.',
   early_reposition_min_dte:'Lower DTE boundary for the early-reposition window, inclusive.',
   early_reposition_max_dte:'Upper DTE boundary for the early-reposition window, inclusive.',
-  early_reposition_max_delta:'Upper absolute-delta limit for early repositioning; the threatened leg must be below this value.',
-  early_reposition_max_total_delta:'Maximum combined absolute delta allowed for the early-reposition rule.',
   long_reposition_min_dte:'Long-DTE repositioning applies strictly above this DTE when a leg reaches the threat-delta threshold.',
   low_delta_trigger:'When both legs are below the general alert level, at least one must be below this delta to trigger low-delta tightening.',
   single_leg_keep_delta_min:'During a one-leg reposition, the untested leg is kept only when its absolute delta is at least this value; otherwise both legs are repositioned.',
@@ -70,11 +77,17 @@ function validateRuleset(data) {
   if (p.low_delta_replacement_target === undefined) p.low_delta_replacement_target = 0.25;
   if (p.hedge_max_hold_days === undefined) p.hedge_max_hold_days = 3;
   delete p.long_reposition_max_dte;
+  delete p.early_reposition_max_delta;
+  delete p.early_reposition_max_total_delta;
   for (const key of REQUIRED_RULES) if (!Number.isFinite(p[key])) throw Error(`Ruleset is missing numeric parameter: ${key}`);
   for (const key of INTEGER_RULES) if (!Number.isInteger(p[key]) || p[key] < 1) throw Error(`${RULE_LABELS[key]} must be a positive whole number.`);
-  const deltaRules = REQUIRED_RULES.filter(key => key.includes('delta') && key !== 'early_reposition_max_total_delta');
+  const deltaRules = REQUIRED_RULES.filter(key => key.includes('delta'));
   for (const key of deltaRules) if (p[key] < 0 || p[key] > 1) throw Error(`${RULE_LABELS[key]} must be between 0 and 1.`);
-  if (p.early_reposition_max_total_delta < 0 || p.early_reposition_max_total_delta > 2) throw Error('Early reposition maximum combined absolute delta must be between 0 and 2.');
+  for (const key of ['risk_reposition_delta', 'risk_roll_delta']) {
+    if (Object.hasOwn(p, key) && (!Number.isFinite(p[key]) || p[key] <= 0 || p[key] > 1)) {
+      throw Error(`${RULE_LABELS[key]} must be greater than 0 and at most 1.`);
+    }
+  }
   if (p.vol_spike_ratio <= 0) throw Error('Volatility spike ratio must be greater than zero.');
   if (p.hedge_min_untested_delta > p.hedge_max_untested_delta) throw Error('Hedge minimum untested-leg delta cannot exceed its maximum.');
   if (p.early_reposition_min_dte > p.early_reposition_max_dte) throw Error('Early reposition minimum DTE cannot exceed its maximum.');
@@ -90,9 +103,7 @@ function renderRulesEditor(data) {
     labelRow.append(label, info);
     const input = document.createElement('input'); input.type = 'number'; input.required = true; input.dataset.ruleKey = key; input.value = String(value);
     if (INTEGER_RULES.has(key)) { input.min = '1'; input.step = '1'; }
-    else if (key === 'early_reposition_max_total_delta') { input.min = '0'; input.max = '2'; input.step = '0.01'; }
     else if (key.includes('delta')) { input.min = '0'; input.max = '1'; input.step = '0.01'; }
-    else if (key === 'vol_spike_ratio') { input.min = '0.05'; input.step = '0.05'; }
     else input.step = 'any';
     const hint = document.createElement('small'); hint.textContent = key;
     field.append(labelRow, input, hint);
@@ -119,15 +130,16 @@ function applyRuleset(data, {renderEditor = true, edited = false} = {}) {
   CLOSE_REVIEW_DELTA=p.close_review_delta; HEDGE_MAX_CALL_DELTA=p.hedge_max_call_delta; HEDGE_MIN_UNTESTED_DELTA=p.hedge_min_untested_delta; HEDGE_MAX_UNTESTED_DELTA=p.hedge_max_untested_delta; HEDGE_MAX_HOLD_DAYS=p.hedge_max_hold_days;
   VOL_SPIKE_RATIO=p.vol_spike_ratio; ROLL_DTE=p.roll_dte; EARLY_REPOSITION_MIN_DTE=p.early_reposition_min_dte; EARLY_REPOSITION_MAX_DTE=p.early_reposition_max_dte;
   LONG_REPOSITION_MIN_DTE=p.long_reposition_min_dte; LONG_REPOSITION_DELTA=THREAT_DELTA; SINGLE_LEG_KEEP_DELTA_MIN=p.single_leg_keep_delta_min; LOW_DELTA_REPLACEMENT_TARGET=p.low_delta_replacement_target;
-  EARLY_REPOSITION_MAX_DELTA=p.early_reposition_max_delta; EARLY_REPOSITION_MAX_TOTAL_DELTA=p.early_reposition_max_total_delta;
   LOW_DELTA_TRIGGER=p.low_delta_trigger; LOW_DELTA_REPLACE_BELOW=p.low_delta_replace_below; VOL_WINDOW=p.vol_window; VOL_BASELINE_WINDOW=p.vol_baseline_window;
   CONTRACT_MULTIPLIER=p.contract_multiplier; SHARES_PER_CONTRACT=p.shares_per_contract; RULESET=data;
   if (renderEditor) { renderRulesEditor(data); $('rules-summary').open = true; RULESET_EDITED = false; }
   else if (edited) RULESET_EDITED = true;
   $('rule-distinction').textContent = `These are separate thresholds: the general action alert is ${ALERT_DELTA.toFixed(2)}, while the long-DTE reposition rule uses ${THREAT_DELTA.toFixed(2)} for DTE above ${LONG_REPOSITION_MIN_DTE}.`;
-  const list=[`Expiry selection: standard monthly expirations only; entry/roll DTE is a target, using the first monthly expiry on or after it`,`Entry: ${ENTRY_DTE} target DTE, each leg near ${ENTRY_DELTA.toFixed(2)} absolute delta`,`Replacement target: absolute delta <= ${REPLACEMENT_DELTA.toFixed(2)}`,`General action alert threshold: ${ALERT_DELTA.toFixed(2)} absolute delta (used by roll, hedge, low-delta, and early-reposition rules)`,`Roll: DTE <= ${ROLL_DTE} with a threatened leg; replace both legs into one new monthly expiration`,`Reposition: keep the untested leg unchanged when |delta| >= ${SINGLE_LEG_KEEP_DELTA_MIN.toFixed(2)}; if below, reposition it too toward ${LOW_DELTA_REPLACEMENT_TARGET.toFixed(2)}`,`Temporary-close trigger: delta >= ${CLOSE_REVIEW_DELTA.toFixed(2)} and either a strike breach or rolling realized volatility >= baseline x ${VOL_SPIKE_RATIO.toFixed(2)}; backtest buys back both legs at the daily close, realizes PnL, and can enter again on the next eligible bar`,`HEDGE: call delta > ${ALERT_DELTA.toFixed(2)} and <= ${HEDGE_MAX_CALL_DELTA.toFixed(2)}; untested put ${HEDGE_MIN_UNTESTED_DELTA.toFixed(2)}-${HEDGE_MAX_UNTESTED_DELTA.toFixed(2)}; no rolling-volatility spike. No pyramiding. Close on a daily-close retracement, on option reposition/roll/close, or after ${HEDGE_MAX_HOLD_DAYS} trading bars. Continued upside, or a still-threatened call at the time limit, closes the stock hedge and repositions the call`,`Low-delta reposition: both legs < ${ALERT_DELTA.toFixed(2)}, one < ${LOW_DELTA_TRIGGER.toFixed(2)}; replace legs < ${LOW_DELTA_REPLACE_BELOW.toFixed(2)} toward ${LOW_DELTA_REPLACEMENT_TARGET.toFixed(2)}`,`Early reposition: ${EARLY_REPOSITION_MIN_DTE}-${EARLY_REPOSITION_MAX_DTE} DTE; threatened-leg delta >= ${ALERT_DELTA.toFixed(2)} and < ${EARLY_REPOSITION_MAX_DELTA.toFixed(2)}; combined absolute delta < ${EARLY_REPOSITION_MAX_TOTAL_DELTA.toFixed(2)}`,`Long-DTE reposition: DTE > ${LONG_REPOSITION_MIN_DTE}; threatened-leg delta >= ${LONG_REPOSITION_DELTA.toFixed(2)}`,`Rolling-volatility spike: current rolling realized volatility >= baseline x ${VOL_SPIKE_RATIO.toFixed(2)}`];
-  list.push(`DTE ${EARLY_REPOSITION_MAX_DTE + 1}-${LONG_REPOSITION_MIN_DTE}: HOLD unless a higher-priority risk rule applies`);
-  if (ROLL_DTE < EARLY_REPOSITION_MIN_DTE - 1) list.push(`DTE ${ROLL_DTE + 1}-${EARLY_REPOSITION_MIN_DTE - 1}: HOLD unless temporary-close review, HEDGE, or low-delta tightening applies`);
+  const list=[`Expiry selection: standard monthly expirations only; entry/roll DTE is a target, using the first monthly expiry on or after it`,`Entry: ${ENTRY_DTE} target DTE, each leg near ${ENTRY_DELTA.toFixed(2)} absolute delta`,`Replacement target: absolute delta <= ${REPLACEMENT_DELTA.toFixed(2)}`,`General action alert threshold: ${ALERT_DELTA.toFixed(2)} absolute delta (used by roll, hedge, low-delta, and early-reposition rules)`,`Roll: DTE <= ${ROLL_DTE} with a threatened leg; replace both legs into one new monthly expiration`,`Reposition: keep the untested leg unchanged when |delta| >= ${SINGLE_LEG_KEEP_DELTA_MIN.toFixed(2)}; if below, reposition it too toward ${LOW_DELTA_REPLACEMENT_TARGET.toFixed(2)}`,`Temporary-close trigger: delta >= ${CLOSE_REVIEW_DELTA.toFixed(2)} and either a strike breach or rolling realized volatility >= baseline x ${VOL_SPIKE_RATIO.toFixed(2)}; backtest buys back both legs at the daily close, realizes PnL, and can enter again on the next eligible bar`,`HEDGE: call delta > ${ALERT_DELTA.toFixed(2)} and <= ${HEDGE_MAX_CALL_DELTA.toFixed(2)}; untested put ${HEDGE_MIN_UNTESTED_DELTA.toFixed(2)}-${HEDGE_MAX_UNTESTED_DELTA.toFixed(2)}; no rolling-volatility spike. No pyramiding. Close on a daily-close retracement, on option reposition/roll/close, or after ${HEDGE_MAX_HOLD_DAYS} trading bars. Continued upside, or a still-threatened call at the time limit, closes the stock hedge and repositions the call`,`Low-delta reposition: both legs < ${ALERT_DELTA.toFixed(2)}, one < ${LOW_DELTA_TRIGGER.toFixed(2)}; replace legs < ${LOW_DELTA_REPLACE_BELOW.toFixed(2)} toward ${LOW_DELTA_REPLACEMENT_TARGET.toFixed(2)}`,`Early reposition: ${EARLY_REPOSITION_MIN_DTE}-${EARLY_REPOSITION_MAX_DTE} DTE, triggered at a short leg's |delta| >= ${ALERT_DELTA.toFixed(2)}`,`Long-DTE reposition: DTE > ${LONG_REPOSITION_MIN_DTE}; threatened-leg delta >= ${LONG_REPOSITION_DELTA.toFixed(2)}`,`Rolling-volatility spike: current rolling realized volatility >= baseline x ${VOL_SPIKE_RATIO.toFixed(2)}`];
+  if (EARLY_REPOSITION_MAX_DTE < LONG_REPOSITION_MIN_DTE) list.push(`DTE ${EARLY_REPOSITION_MAX_DTE + 1}-${LONG_REPOSITION_MIN_DTE}: no standard early or long reposition rule`);
+  if (ROLL_DTE < EARLY_REPOSITION_MIN_DTE - 1) list.push(`DTE ${ROLL_DTE + 1}-${EARLY_REPOSITION_MIN_DTE - 1}: no standard early reposition rule`);
+  if (p.risk_reposition_delta !== undefined) list.push(`Risk reposition: |delta| >= ${p.risk_reposition_delta.toFixed(2)} above ${ROLL_DTE} DTE. Roll inside the roll window.`);
+  if (p.risk_roll_delta !== undefined) list.push(`Risk roll: either leg at |delta| >= ${p.risk_roll_delta.toFixed(2)} triggers a roll of both legs to a later monthly expiry.`);
   $('rules-list').innerHTML=list.map(x=>`<li>${x}</li>`).join(''); $('rules-summary').hidden=false; $('rules-status').textContent=`${RULESET_EDITED ? 'Edited' : 'Loaded'}: ${data.name||'Short Strangle Strategy'}`;
 }
 function updateRulesFromEditor() {
@@ -185,14 +197,19 @@ function backtest(bars,step,rate){
     }
     const vals=Object.fromEntries(['P','C'].map(r=>[r,bs(b.close,legs[r].k,dte(b.day,legs[r].exp),vol,rate,r)[1]]));
     const ap=Math.abs(vals.P),ac=Math.abs(vals.C),d=Math.min(...['P','C'].map(r=>dte(b.day,legs[r].exp)));
-    const maxDelta=Math.max(ap,ac),totalDelta=ap+ac,breach=b.close<=legs.P.k||b.close>=legs.C.k;
+    const maxDelta=Math.max(ap,ac),breach=b.close<=legs.P.k||b.close>=legs.C.k;
     let act='',rights=[];
     if(d<=0){act='ROLL';rights=['P','C'];}
-    else if(d<=p.roll_dte&&maxDelta>=p.alert_delta){act='ROLL';rights=['P','C'];}
+    else if(d<=p.roll_dte&&maxDelta>=Math.min(p.alert_delta,p.risk_reposition_delta??Infinity,p.risk_roll_delta??Infinity)){act='ROLL';rights=['P','C'];}
     else if(maxDelta>=p.close_review_delta&&(spike||breach)){act='CLOSE';rights=['P','C'];}
+    else if(maxDelta>=(p.risk_roll_delta??Infinity)){act='ROLL';rights=['P','C'];}
+    else if(d>p.roll_dte&&maxDelta>=(p.risk_reposition_delta??Infinity)){
+      act='REPOSITION';
+      rights=['P','C'].filter(right=>Math.abs(vals[right])>=p.risk_reposition_delta);
+    }
     else if(ac>p.alert_delta&&ac<=p.hedge_max_call_delta&&ap>=p.hedge_min_untested_delta&&ap<=p.hedge_max_untested_delta&&!spike){act='HEDGE';}
     else if(ap<p.alert_delta&&ac<p.alert_delta&&Math.min(ap,ac)<p.low_delta_trigger){act='REPOSITION';rights=['P','C'].filter(r=>Math.abs(vals[r])<p.low_delta_replace_below);}
-    else if(d>=p.early_reposition_min_dte&&d<=p.early_reposition_max_dte&&maxDelta>=p.alert_delta&&maxDelta<p.early_reposition_max_delta&&totalDelta<p.early_reposition_max_total_delta){act='REPOSITION';rights=['P','C'].filter(r=>Math.abs(vals[r])>=p.alert_delta);}
+    else if(d>=p.early_reposition_min_dte&&d<=p.early_reposition_max_dte&&maxDelta>=p.alert_delta){act='REPOSITION';rights=['P','C'].filter(r=>Math.abs(vals[r])>=p.alert_delta);}
     else if(d>p.long_reposition_min_dte&&maxDelta>=p.threat_delta){act='REPOSITION';rights=['P','C'].filter(r=>Math.abs(vals[r])>=p.threat_delta);}
     if(act==='REPOSITION'&&rights.length===1){const other=rights[0]==='P'?'C':'P';if(Math.abs(vals[other])<p.single_leg_keep_delta_min)rights=['P','C'];}
     let hedgeExited=false;
@@ -224,7 +241,9 @@ function backtest(bars,step,rate){
     }
     if(!act)continue;
     if(act==='ROLL'){
-      const newExpiry=monthlyExpiryOnOrAfter(dayAdd(b.day,p.entry_dte));
+      const targetDay = dayAdd(b.day, p.entry_dte);
+      const latestExpiry = legs.P.exp > legs.C.exp ? legs.P.exp : legs.C.exp;
+      const newExpiry = monthlyExpiryOnOrAfter(targetDay > latestExpiry ? targetDay : dayAdd(latestExpiry, 1));
       for(const r of rights){const old=legs[r];add(act,r,old,false,'close old leg; roll');delete legs[r];}
       for(const r of rights){const target=Math.abs(vals[r])<p.single_leg_keep_delta_min?p.low_delta_replacement_target:p.replacement_delta;legs[r]={k:strike(b.close,newExpiry,b.day,vol,target,r,step,rate)[0],exp:newExpiry};add(act,r,legs[r],true,'open replacement expiry');}
       expiry=Object.values(legs).map(leg=>leg.exp).sort()[0];
@@ -241,6 +260,32 @@ document.querySelectorAll('.tab').forEach(b=>b.onclick=()=>{document.querySelect
 </script>
 <script>
 const renderBacktestWithComboDelta = render;
+
+function renderActiveDays(trades) {
+  const byDay = new Map();
+  for (const {day, action} of trades) {
+    if (action === 'EXIT' || action === 'HEDGE_EXIT') continue;
+    if (!byDay.has(day)) byDay.set(day, {day, total: 0, counts: new Map()});
+    const activity = byDay.get(day);
+    activity.total++;
+    activity.counts.set(action, (activity.counts.get(action) ?? 0) + 1);
+  }
+  const busiest = [...byDay.values()]
+    .sort((a, b) => b.total - a.total || a.day.localeCompare(b.day))
+    .slice(0, 10);
+  const items = busiest.map(({day, total, counts}) => {
+    const breakdown = [...counts.keys()].sort()
+      .map(action => `${action}=${counts.get(action)}`).join(', ');
+    return `${day}: ${total} action ${total === 1 ? 'row' : 'rows'} (${breakdown})`;
+  });
+  $('active-days-list').replaceChildren(...(items.length ? items : ['None']).map(text => {
+    const item = document.createElement('li');
+    item.textContent = text;
+    return item;
+  }));
+  $('active-days').hidden = false;
+}
+
 render = function(result) {
   const nativeNewPlot = Plotly.newPlot;
   try {
@@ -276,6 +321,7 @@ render = function(result) {
     row.cells[11].textContent = comboRealizedPnl.toFixed(2);
   });
   const trades = result.trades;
+  renderActiveDays(trades);
   const isOpeningTrade = t => t.action === 'ENTRY' || t.action === 'HEDGE' || t.note.toLowerCase().startsWith('open ');
   const countsByDay = {};
   const seenByDay = {};
@@ -498,5 +544,5 @@ $('load-rules').onclick=()=>$('rules-file').click();
 $('rules-editor').addEventListener('change',()=>{try{updateRulesFromEditor();$('status').textContent='Rule values updated. Run the backtest to apply them.'}catch(error){$('rules-status').textContent=error.message;$('status').innerHTML=`<span class="error">${error.message}</span>`}});
 $('save-rules').onclick=()=>{try{updateRulesFromEditor();const file=new Blob([JSON.stringify(RULESET,null,2)+'\n'],{type:'application/json'});const url=URL.createObjectURL(file);const link=document.createElement('a');link.href=url;link.download='short_strangle_rules_custom.json';document.body.appendChild(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);$('status').textContent='Customized ruleset downloaded as short_strangle_rules_custom.json.'}catch(error){$('status').innerHTML=`<span class="error">${error.message}</span>`}};
 $('rules-file').onchange=async()=>{try{const file=$('rules-file').files[0];if(!file)return;applyRuleset(JSON.parse(await file.text()));$('status').textContent='Ruleset loaded. Edit values if needed, then run the backtest.'}catch(error){RULESET=null;$('rules-editor').replaceChildren();$('rules-status').textContent='Ruleset not loaded';$('rules-summary').hidden=true;$('status').innerHTML=`<span class="error">${error.message}</span>`}};
-$('run').onclick=async()=>{try{if(!RULESET)throw Error('Load short_strangle_rules.json before running the backtest.');updateRulesFromEditor();if(!$('file').files[0])throw Error('Select an OHLC CSV first.');$('status').textContent='Reading file and calculating…';const bars=parseCsv(await $('file').files[0].text());if(bars.length<Math.max(VOL_WINDOW,VOL_BASELINE_WINDOW)+2)throw Error('Not enough daily bars for the loaded volatility windows.');const result=backtest(bars,+$('step').value,+$('rate').value);render(result);$('status').textContent='Backtest complete using '+(RULESET.name||'loaded ruleset')+'.'}catch(error){$('status').innerHTML=`<span class="error">${error.message}</span>`}};
+$('run').onclick=async()=>{try{if(!RULESET)throw Error('Load a ruleset JSON from the data folder before running the backtest.');updateRulesFromEditor();if(!$('file').files[0])throw Error('Select an OHLC CSV first.');$('status').textContent='Reading file and calculating…';const bars=parseCsv(await $('file').files[0].text());if(bars.length<Math.max(VOL_WINDOW,VOL_BASELINE_WINDOW)+2)throw Error('Not enough daily bars for the loaded volatility windows.');const result=backtest(bars,+$('step').value,+$('rate').value);render(result);$('status').textContent='Backtest complete using '+(RULESET.name||'loaded ruleset')+'.'}catch(error){$('status').innerHTML=`<span class="error">${error.message}</span>`}};
 </script></body></html>
