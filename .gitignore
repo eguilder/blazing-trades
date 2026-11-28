@@ -9,6 +9,10 @@
 *.csv
 *.xlsx
 
+# Keep generated and customized rulesets local.
+/data/**/*.json
+!/data/short_strangle_rules.json
+
 # session/agent artifacts
 .continue/
 

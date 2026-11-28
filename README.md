@@ -23,10 +23,7 @@ A collection of tools for downloading IBKR market data, inspecting option positi
 ├── short_strangle_monte_carlo.py        # Search for cost-aware backtest rulesets
 ├── pl_report.py                         # Report realized P&L from broker CSV exports
 ├── data/
-│   ├── short_strangle_rules.json        # Default strategy rules
-│   ├── short_strangle_rules_mpwr.json   # Customized MPWR rules
-│   ├── mpwr_1d_refined_rules.json       # Saved cost-aware optimizer result
-│   └── mpwr_1d_risk_roll_rules.json     # MPWR variant that rolls at 0.40 absolute delta
+│   └── short_strangle_rules.json        # Default strategy rules
 ├── tests/
 │   ├── test_premium_calculation.py      # Premium signs, intrinsic value, and scaling
 │   ├── test_short_strangle_backtest.py  # Pricing, strike selection, and reporting
@@ -51,7 +48,8 @@ uses Yahoo Finance, and the backtest and optimizer work from local files.
 
 The two HTML pages use Plotly from a CDN and read their inputs through file
 pickers. Download ticker data separately with `ibkr_historical.py` and keep
-strategy rulesets under `data/`.
+strategy rulesets under `data/`. Git tracks the default ruleset and ignores
+local ruleset JSON files saved there.
 
 ---
 
@@ -435,7 +433,7 @@ quotes are not included in the ticker CSV.
 ```powershell
 py -3 .\short_strangle_backtest.py .\data\mpwr_1d.csv
 py -3 .\short_strangle_backtest.py .\data\mpwr_1d.csv --start 2025-11-04 --end 2026-11-04
-py -3 .\short_strangle_backtest.py .\data\mpwr_1d.csv --ruleset .\data\short_strangle_rules_mpwr.json
+py -3 .\short_strangle_backtest.py .\data\mpwr_1d.csv --ruleset .\data\short_strangle_rules.json
 ```
 
 The output lists estimated option fills, stock hedge entries and exits, total
@@ -466,7 +464,7 @@ Open the HTML page and choose a daily OHLC file under **Ticker data CSV**. Click
 strike increment and risk-free rate if needed, then click **Run backtest**. You
 can edit rules in the page and rerun without editing the source JSON. Use
 **Download customized ruleset JSON** to export your changes in the same
-schema. Save exports under `data/` when adding them to the repository.
+schema. Save exports under `data/` for local use.
 
 - The **PnL chart** shows daily realized plus estimated unrealized P&L, with
   separate markers for opens and closes. Hover over a day or fill for details.
@@ -503,7 +501,7 @@ reproducible search. Explicit risk-roll and risk-reposition thresholds stay
 fixed at the supplied values.
 
 ```powershell
-py -3 .\short_strangle_monte_carlo.py .\data\mpwr_1d.csv 500 --ruleset .\data\short_strangle_rules_mpwr.json --cost-per-trade 175
+py -3 .\short_strangle_monte_carlo.py .\data\mpwr_1d.csv 500 --ruleset .\data\short_strangle_rules.json --cost-per-trade 175
 ```
 
 The selection score is gross P&L minus estimated fill costs and gross maximum
