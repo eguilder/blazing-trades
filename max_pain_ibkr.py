@@ -19,6 +19,7 @@ from typing import Iterable
 asyncio.set_event_loop(asyncio.new_event_loop())
 
 from ib_insync import IB, Option, Stock  # noqa: E402
+from short_strangle_rules import is_monthly_expiry
 
 TRADING_CLASS_BY_SYMBOL = {
     "ASML": "ASL",
@@ -90,7 +91,7 @@ def calculate_max_pain(rows: Iterable[OptionRow]) -> dict[str, object]:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "Fetch one IBKR option expiration and calculate open-interest max pain.\n"
+            "Fetch one standard monthly IBKR option expiration and calculate open-interest max pain.\n"
             "TWS or IB Gateway must be running with API access enabled. "
             "The default market-data type is delayed (3)."
         ),
@@ -154,6 +155,8 @@ def normalize_expiration(value: str) -> str:
     digits = value.replace("-", "")
     if len(digits) != 8 or not digits.isdigit():
         raise ValueError("expiration must be YYYYMMDD or YYYY-MM-DD")
+    if not is_monthly_expiry(digits):
+        raise ValueError("expiration must be a standard monthly option expiration (third Friday, holiday-adjusted)")
     return digits
 
 
@@ -203,7 +206,7 @@ def fetch_rows(
                 f"No valid {trading_class} option contracts were found for "
                 f"{underlying.symbol} {expiration} on {args.exchange}"
             )
-        available = sorted({e for d in definitions for e in d.expirations})
+        available = sorted({e for d in definitions for e in d.expirations if is_monthly_expiry(e)})
         raise RuntimeError(f"Expiration {expiration} is unavailable. Recent expirations: {available[:8]}")
     if contracts:
         multiplier = float(next((c.multiplier for c in contracts if c.multiplier), "100"))

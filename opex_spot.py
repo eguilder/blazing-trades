@@ -4,8 +4,8 @@
 
 import pandas as pd
 import yfinance as yf
-import calendar
 from datetime import datetime, timedelta
+from short_strangle_rules import is_monthly_expiry, monthly_expiry_for_month
 
 # ============================================================
 # CONFIGURATION
@@ -33,21 +33,12 @@ NUM_MONTHS = 12
 OUTPUT_CSV = "opex_study_results.csv"
 
 # ============================================================
-# THIRD FRIDAY FUNCTION
+# STANDARD MONTHLY EXPIRATION FUNCTION
 # ============================================================
 
-def third_friday(year, month):
-
-    cal = calendar.monthcalendar(year, month)
-
-    friday_column = calendar.FRIDAY
-
-    if cal[0][friday_column] != 0:
-        day = cal[2][friday_column]
-    else:
-        day = cal[3][friday_column]
-
-    return datetime(year, month, day)
+def monthly_expiration(year, month):
+    expiry = monthly_expiry_for_month(year, month)
+    return datetime.combine(expiry, datetime.min.time())
 
 # ============================================================
 # SAFE OPTION PRICING
@@ -85,15 +76,8 @@ def get_next_monthly_expiration(ticker):
 
         exp_date = pd.Timestamp(exp)
 
-        # Monthly expirations generally
-        # occur between 15th and 21st
-
-        if 15 <= exp_date.day <= 21:
-
-            # Thursday or Friday
-            if exp_date.weekday() in [3, 4]:
-
-                monthly_expirations.append(exp)
+        if is_monthly_expiry(exp_date.date()):
+            monthly_expirations.append(exp)
 
     monthly_expirations = sorted(
         monthly_expirations
@@ -126,7 +110,7 @@ for i in range(NUM_MONTHS):
     year = month_date.year
     month = month_date.month
 
-    opex = third_friday(year, month)
+    opex = monthly_expiration(year, month)
 
     if opex <= today:
         historical_opex_dates.append(opex)

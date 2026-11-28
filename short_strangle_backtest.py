@@ -29,24 +29,30 @@ from short_strangle_rules import (
     ENTRY_DELTA,
     ENTRY_DTE,
     HEDGE_MAX_CALL_DELTA,
+    HEDGE_MAX_HOLD_DAYS,
+    LONG_REPOSITION_MIN_DTE,
     REPLACEMENT_DELTA,
     THREAT_DELTA,
     VOL_SPIKE_RATIO,
     VOL_WINDOW,
     VOL_BASELINE_WINDOW,
     SHARES_PER_CONTRACT,
+    SINGLE_LEG_KEEP_DELTA_MIN,
+    LOW_DELTA_REPLACEMENT_TARGET,
     RULESET_PATH,
     configure_ruleset,
     load_ruleset,
     classify_position,
+    next_monthly_expiry,
 )
 
 
 NORM = NormalDist()
 RULE_CONSTANT_NAMES = (
     "ALERT_DELTA", "CLOSE_REVIEW_DELTA", "CONTRACT_MULTIPLIER", "ENTRY_DELTA",
-    "ENTRY_DTE", "HEDGE_MAX_CALL_DELTA", "REPLACEMENT_DELTA", "THREAT_DELTA",
+    "ENTRY_DTE", "HEDGE_MAX_CALL_DELTA", "HEDGE_MAX_HOLD_DAYS", "LONG_REPOSITION_MIN_DTE", "REPLACEMENT_DELTA", "THREAT_DELTA",
     "VOL_SPIKE_RATIO", "VOL_WINDOW", "VOL_BASELINE_WINDOW", "SHARES_PER_CONTRACT",
+    "SINGLE_LEG_KEEP_DELTA_MIN", "LOW_DELTA_REPLACEMENT_TARGET",
 )
 
 
@@ -195,19 +201,67 @@ def round_strike(value: float, step: float, direction: str) -> float:
 def choose_strike(spot: float, expiry: date, day: date, volatility: float,
                   target_delta: float, right: str, args: argparse.Namespace,
                   enforce_cap: bool = True) -> tuple[float, float, float]:
-    """Find a strike near target, optionally enforcing an absolute-delta cap."""
+    """Find the nearest outward strike to target without a fixed search window."""
     years = max((expiry - day).days, 1) / 365.0
     if right == "P":
         center = round_strike(spot, args.strike_step, "down")
-        strikes = [center - args.strike_step * offset for offset in range(0, 101)]
+        direction = -1
+        max_offset = max(0, math.ceil(center / args.strike_step) - 1)
     else:
         center = round_strike(spot, args.strike_step, "up")
-        strikes = [center + args.strike_step * offset for offset in range(0, 101)]
+        direction = 1
+        max_offset = 2**52
+
+    def evaluate(offset: int) -> tuple[float, float, float] | None:
+        strike = center + direction * args.strike_step * offset
+        if strike <= 0 or not math.isfinite(strike):
+            return None
+        _, delta, theta = bs_values(
+            spot, strike, years, volatility, args.risk_free_rate, right,
+        )
+        return strike, delta, theta
+
+    first = evaluate(0)
+    if first is None:
+        raise ValueError(f"Could not find a positive {right} strike at or below delta {target_delta}")
+    if abs(first[1]) <= target_delta:
+        boundary = 0
+    else:
+        low = 0
+        high = 1
+        found = False
+        while high <= max_offset:
+            candidate = evaluate(high)
+            if candidate is not None and abs(candidate[1]) <= target_delta:
+                found = True
+                break
+            low = high
+            if high == max_offset:
+                break
+            high = min(high * 2, max_offset) if right == "P" else high * 2
+        if not found and enforce_cap:
+            raise ValueError(f"Could not find a {right} strike at or below delta {target_delta}")
+        if found:
+            while high - low > 1:
+                middle = (low + high) // 2
+                candidate = evaluate(middle)
+                if candidate is not None and abs(candidate[1]) <= target_delta:
+                    high = middle
+                else:
+                    low = middle
+            boundary = high
+        else:
+            boundary = max_offset
+
+    offsets = {boundary}
+    if boundary > 0:
+        offsets.add(boundary - 1)
     candidates = []
-    for strike in strikes:
-        if strike <= 0:
+    for offset in offsets:
+        candidate = evaluate(offset)
+        if candidate is None:
             continue
-        price, delta, theta = bs_values(spot, strike, years, volatility, args.risk_free_rate, right)
+        strike, delta, theta = candidate
         if not enforce_cap or abs(delta) <= target_delta:
             candidates.append((abs(target_delta - abs(delta)), strike, delta, theta))
     if not candidates:
@@ -228,7 +282,8 @@ def trade_leg(trades: list[Trade], day: date, action: str, leg: Leg,
     contracts = abs(leg.quantity)
     # Short opening = credit; buying back a short = debit.
     cash_flow = price * contracts * args.multiplier * (1 if opening else -1)
-    trades.append(Trade(day, action, leg.right, leg.expiry, leg.strike, delta, price, spot, cash_flow, note, total_delta))
+    signed_delta = delta * (-1 if leg.quantity < 0 else 1)
+    trades.append(Trade(day, action, leg.right, leg.expiry, leg.strike, signed_delta, price, spot, cash_flow, note, total_delta))
     return cash_flow
 
 
@@ -239,7 +294,7 @@ def total_short_delta(legs: dict[str, Leg], spot: float, day: date, volatility: 
 def combo_delta(legs: dict[str, Leg], spot: float, day: date,
                 volatility: float, args: argparse.Namespace) -> float:
     """Return the signed delta of the currently open short-option combo."""
-    return sum(option_value(leg, spot, day, volatility, args)[1]
+    return sum(option_value(leg, spot, day, volatility, args)[1] * leg.quantity
                for leg in legs.values())
 
 
@@ -281,6 +336,8 @@ def run_backtest(bars: list[Bar], args: argparse.Namespace) -> tuple[list[Trade]
     cash = 0.0
     hedge_shares = 0
     hedge_entry_price = None
+    hedge_entry_bar = None
+    hedge_peak_price = None
     legs: dict[str, Leg] = {}
     expiry = None
     history: list[Bar] = []
@@ -288,7 +345,7 @@ def run_backtest(bars: list[Bar], args: argparse.Namespace) -> tuple[list[Trade]
     # Reserve the terminal bar for closing the remaining position.  This
     # prevents a final-day roll/reposition from creating an artificial open
     # trade with no subsequent holding period.
-    for bar in bars[:-1]:
+    for bar_index, bar in enumerate(bars[:-1]):
         history.append(bar)
         vol = realized_vol(history, args.vol_window)
         baseline = realized_vol(history, args.vol_baseline_window)
@@ -298,7 +355,7 @@ def run_backtest(bars: list[Bar], args: argparse.Namespace) -> tuple[list[Trade]
         vol_spike = vol >= baseline * args.vol_spike_ratio
 
         if not legs:
-            expiry = bar.day + timedelta(days=args.entry_dte)
+            expiry = next_monthly_expiry(bar.day + timedelta(days=args.entry_dte))
             try:
                 put_strike, _, _ = choose_strike(bar.close, expiry, bar.day, vol, args.entry_delta, "P", args, enforce_cap=False)
                 call_strike, _, _ = choose_strike(bar.close, expiry, bar.day, vol, args.entry_delta, "C", args, enforce_cap=False)
@@ -312,21 +369,25 @@ def run_backtest(bars: list[Bar], args: argparse.Namespace) -> tuple[list[Trade]
             entry_values = total_short_delta(legs, bar.close, bar.day, vol, args)
             current_combo_delta = 0.0
             for leg in legs.values():
-                current_combo_delta += entry_values[leg.right][1]
-                cash += trade_leg(trades, bar.day, "ENTRY", leg, bar.close, vol, args, True, f"new {args.entry_dte} DTE strangle", current_combo_delta)
-            messages.append(f"{bar.day} ENTRY spot {bar.close:.2f}, vol {vol:.3f}, combo delta {current_combo_delta:.3f}, strikes P{put_strike:g}/C{call_strike:g}")
+                current_combo_delta += entry_values[leg.right][1] * leg.quantity
+                cash += trade_leg(trades, bar.day, "ENTRY", leg, bar.close, vol, args, True, f"new monthly strangle; target {args.entry_dte} DTE", current_combo_delta)
+            actual_dte = (expiry - bar.day).days
+            messages.append(f"{bar.day} ENTRY spot {bar.close:.2f}, monthly expiry {expiry}, {actual_dte} DTE (target {args.entry_dte}), vol {vol:.3f}, combo delta {current_combo_delta:.3f}, strikes P{put_strike:g}/C{call_strike:g}")
             continue
 
         values = total_short_delta(legs, bar.close, bar.day, vol, args)
         abs_put = abs(values["P"][1])
         abs_call = abs(values["C"][1])
         max_delta = max(abs_put, abs_call)
-        current_combo_delta = values["P"][1] + values["C"][1]
-        dte = (expiry - bar.day).days
+        current_combo_delta = (
+            values["P"][1] * legs["P"].quantity
+            + values["C"][1] * legs["C"].quantity
+        )
+        dte = min((leg.expiry - bar.day).days for leg in legs.values())
 
         if dte <= 0:
             action = "ROLL"
-            reason = "synthetic expiration reached"
+            reason = "synthetic expiration reached; roll both legs into the same new expiration"
             replacement_rights = ("P", "C")
         else:
             rule_result = classify_position(
@@ -349,6 +410,60 @@ def run_backtest(bars: list[Bar], args: argparse.Namespace) -> tuple[list[Trade]
             reason = "; ".join(rule_result.reasons)
             replacement_rights = rule_result.replacement_rights
 
+        # Manage an existing stock hedge before acting on the option signal.
+        # Daily closes approximate a retracement from the highest close since
+        # entry; continued upside while the call remains threatened moves back
+        # to option risk management instead of adding more stock.
+        hedge_exited = False
+        if hedge_shares:
+            hedge_age = bar_index - hedge_entry_bar
+            retraced = hedge_peak_price is not None and bar.close < hedge_peak_price
+            continued_divergence = (
+                not retraced
+                and bar.close > hedge_entry_price
+                and abs_call >= args.alert_delta
+            )
+            max_age = hedge_age >= HEDGE_MAX_HOLD_DAYS
+            option_action = action in {"ROLL", "REPOSITION", "TEMPORARY_CLOSE_REVIEW"}
+            if retraced or continued_divergence or max_age or option_action:
+                hedge_exit_cash = bar.close * hedge_shares
+                cash += hedge_exit_cash
+                exit_reason = (
+                    "price retraced from post-entry high" if retraced else
+                    "upside divergence; reposition the short-call risk" if continued_divergence else
+                    f"{HEDGE_MAX_HOLD_DAYS}-trading-bar hedge limit" if max_age else
+                    f"closing hedge before option {action.lower()}"
+                )
+                trades.append(Trade(
+                    bar.day, "HEDGE_EXIT", "STOCK", None, None, None,
+                    bar.close, bar.close, hedge_exit_cash, exit_reason,
+                    current_combo_delta,
+                ))
+                messages.append(f"{bar.day} HEDGE_EXIT sell {hedge_shares} shares at {bar.close:.2f}: {exit_reason}")
+                hedge_shares = 0
+                hedge_entry_price = None
+                hedge_entry_bar = None
+                hedge_peak_price = None
+                hedge_exited = True
+                reposition_after_hedge = (
+                    continued_divergence
+                    or (max_age and not retraced and abs_call >= args.alert_delta)
+                )
+                if reposition_after_hedge and action not in {"ROLL", "REPOSITION", "TEMPORARY_CLOSE_REVIEW"}:
+                    action = "REPOSITION"
+                    replacement_rights = (
+                        ("P", "C") if abs_put < SINGLE_LEG_KEEP_DELTA_MIN else ("C",)
+                    )
+                    reason = (
+                        "hedge duration ended while the short call remained threatened; "
+                        "close the hedge and reposition the call"
+                        if max_age and not continued_divergence else
+                        "spot continued higher after hedge entry while the short call remained threatened; "
+                        "close the hedge and reposition the call"
+                    )
+            else:
+                hedge_peak_price = max(hedge_peak_price, bar.close)
+
         if action == "TEMPORARY_CLOSE_REVIEW":
             note = f"temporary close after review trigger: {reason}"
             cash += close_all(
@@ -361,9 +476,11 @@ def run_backtest(bars: list[Bar], args: argparse.Namespace) -> tuple[list[Trade]
                 f"combo delta {current_combo_delta:.3f}; realized PnL recorded: {reason}"
             )
             continue
-        if action == "HEDGE" and hedge_shares == 0:
+        if action == "HEDGE" and hedge_shares == 0 and not hedge_exited:
             hedge_shares = math.ceil(abs(values["C"][1]) * args.shares_per_contract)
             hedge_entry_price = bar.close
+            hedge_entry_bar = bar_index
+            hedge_peak_price = bar.close
             hedge_cash = -bar.close * hedge_shares
             cash += hedge_cash
             trades.append(Trade(bar.day, "HEDGE", "STOCK", None, None, None, bar.close, bar.close, hedge_cash, reason, current_combo_delta))
@@ -373,36 +490,49 @@ def run_backtest(bars: list[Bar], args: argparse.Namespace) -> tuple[list[Trade]
             continue
 
         if action == "ROLL":
-            new_expiry = bar.day + timedelta(days=args.entry_dte)
+            new_expiry = next_monthly_expiry(bar.day + timedelta(days=args.entry_dte))
+            rights = list(replacement_rights)
             try:
                 new_strikes = {
-                    right: choose_strike(bar.close, new_expiry, bar.day, vol, args.replacement_delta, right, args)[0]
-                    for right in ("P", "C")
+                    right: choose_strike(
+                        bar.close, new_expiry, bar.day, vol,
+                        LOW_DELTA_REPLACEMENT_TARGET
+                        if abs(values[right][1]) < SINGLE_LEG_KEEP_DELTA_MIN
+                        else args.replacement_delta,
+                        right, args,
+                    )[0]
+                    for right in rights
                 }
             except ValueError as exc:
                 messages.append(f"{bar.day} SKIP ROLL: {exc}; keeping the current position")
                 continue
-            for right in ("P", "C"):
+            for right in rights:
                 old_leg = legs.pop(right)
                 cash += trade_leg(
                     trades, bar.day, action, old_leg, bar.close, vol, args,
                     False, f"close old {right}; {reason}",
                     combo_delta(legs, bar.close, bar.day, vol, args),
                 )
-            expiry = new_expiry
-            for right in ("P", "C"):
-                new_leg = Leg(right, new_strikes[right], expiry)
+            for right in rights:
+                new_leg = Leg(right, new_strikes[right], new_expiry)
                 legs[right] = new_leg
                 cash += trade_leg(
                     trades, bar.day, action, new_leg, bar.close, vol, args,
                     True, "open new expiry",
                     combo_delta(legs, bar.close, bar.day, vol, args),
                 )
+            expiry = min(leg.expiry for leg in legs.values())
         else:
             rights = list(replacement_rights)
             for right in rights:
                 try:
-                    new_strike, _, _ = choose_strike(bar.close, expiry, bar.day, vol, args.replacement_delta, right, args)
+                    leg_expiry = legs[right].expiry
+                    target_delta = (
+                        LOW_DELTA_REPLACEMENT_TARGET
+                        if abs(values[right][1]) < SINGLE_LEG_KEEP_DELTA_MIN
+                        else args.replacement_delta
+                    )
+                    new_strike, _, _ = choose_strike(bar.close, leg_expiry, bar.day, vol, target_delta, right, args)
                 except ValueError as exc:
                     messages.append(f"{bar.day} SKIP {action} {right}: {exc}; keeping the leg unchanged")
                     continue
@@ -412,7 +542,7 @@ def run_backtest(bars: list[Bar], args: argparse.Namespace) -> tuple[list[Trade]
                     False, f"close old {right}; {reason}",
                     combo_delta(legs, bar.close, bar.day, vol, args),
                 )
-                new_leg = Leg(right, new_strike, expiry)
+                new_leg = Leg(right, new_strike, leg_expiry)
                 legs[right] = new_leg
                 cash += trade_leg(
                     trades, bar.day, action, new_leg, bar.close, vol, args,
@@ -437,7 +567,11 @@ def print_report(trades: list[Trade], pnl: float, messages: list[str], bars: lis
     print(f"Backtest period: {bars[0].day} to {bars[-1].day} ({len(bars)} daily bars)")
     print(f"Ruleset: {args.ruleset}")
     print("Approximation: daily closes + Black-Scholes prices using rolling realized volatility; no historical option quotes.")
-    print(f"Entry DTE: {args.entry_dte}; entry delta: {args.entry_delta:.2f}; replacement delta: {args.replacement_delta:.2f}; alert delta: {args.alert_delta:.2f}; long-DTE reposition delta: {args.threat_delta:.2f}")
+    print(f"Entry DTE target: {args.entry_dte}; entry delta: {args.entry_delta:.2f}; replacement delta: {args.replacement_delta:.2f}; alert delta: {args.alert_delta:.2f}; long-DTE reposition delta: {args.threat_delta:.2f}")
+    print("Expiry selection: standard monthly expirations only (third Friday, shifted to Thursday when the market is closed). Entry/roll DTE is a target; the first monthly expiry on or after it is used.")
+    print(f"Long-DTE reposition: DTE > {LONG_REPOSITION_MIN_DTE} and a threatened short-leg delta >= {args.threat_delta:.2f}; no upper-DTE limit.")
+    print(f"Roll: replace both legs into the same new expiry. Reposition: keep the untested leg when |delta| >= {SINGLE_LEG_KEEP_DELTA_MIN:.2f}; if below, adjust it toward {LOW_DELTA_REPLACEMENT_TARGET:.2f}")
+    print(f"Hedge: no pyramiding; close on a daily-close retracement, when an option action is triggered, or after {HEDGE_MAX_HOLD_DAYS} trading bars. Continued upside, or a still-threatened call at the time limit, closes the hedge and repositions the call.")
     print(f"Temporary close: delta >= {args.close_review_delta:.2f} and either a strike breach or rolling realized volatility >= baseline x {args.vol_spike_ratio:.2f}; close both legs at that bar's close, realize PnL, then allow entry on the next eligible bar.")
     print("\nTRADES")
     columns = (

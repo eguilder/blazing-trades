@@ -6,6 +6,7 @@ import json
 import math
 import os
 from dataclasses import dataclass
+from datetime import date, timedelta
 from pathlib import Path
 
 
@@ -14,12 +15,13 @@ RULESET_PATH = Path(os.environ.get("SHORT_STRANGLE_RULESET", DEFAULT_RULESET_PAT
 REQUIRED_PARAMETERS = (
     "entry_dte", "entry_delta", "replacement_delta", "alert_delta", "threat_delta",
     "close_review_delta", "hedge_max_call_delta", "hedge_min_untested_delta",
-    "hedge_max_untested_delta", "vol_spike_ratio", "roll_dte",
+    "hedge_max_untested_delta", "hedge_max_hold_days", "vol_spike_ratio", "roll_dte",
     "early_reposition_min_dte", "early_reposition_max_dte",
-    "long_reposition_min_dte", "long_reposition_max_dte",
+    "long_reposition_min_dte",
     "early_reposition_max_delta", "early_reposition_max_total_delta",
     "low_delta_trigger", "low_delta_replace_below", "vol_window",
     "vol_baseline_window", "contract_multiplier", "shares_per_contract",
+    "single_leg_keep_delta_min", "low_delta_replacement_target",
 )
 
 
@@ -31,6 +33,15 @@ def load_ruleset(path: str | Path | None = None) -> dict:
     if ruleset.get("schema_version") != 1 or not isinstance(ruleset.get("parameters"), dict):
         raise ValueError(f"Unsupported short-strangle ruleset: {selected_path}")
     parameters = ruleset["parameters"]
+    # Keep customized rulesets saved before the single-leg safeguard usable.
+    if "single_leg_keep_delta_min" not in parameters:
+        parameters["single_leg_keep_delta_min"] = parameters.pop("single_leg_untested_delta_max", 0.15)
+    else:
+        parameters.pop("single_leg_untested_delta_max", None)
+    parameters.setdefault("low_delta_replacement_target", 0.25)
+    parameters.setdefault("hedge_max_hold_days", 3)
+    # Older rulesets capped the long-DTE reposition window at 40 DTE.
+    parameters.pop("long_reposition_max_dte", None)
     missing = [key for key in REQUIRED_PARAMETERS if key not in parameters]
     if missing:
         raise ValueError(f"Ruleset {selected_path} is missing parameters: {', '.join(missing)}")
@@ -42,6 +53,9 @@ def load_ruleset(path: str | Path | None = None) -> dict:
     ]
     if invalid:
         raise ValueError(f"Ruleset {selected_path} has non-numeric parameters: {', '.join(invalid)}")
+    hedge_max_hold_days = parameters["hedge_max_hold_days"]
+    if int(hedge_max_hold_days) != hedge_max_hold_days or hedge_max_hold_days < 1:
+        raise ValueError(f"Ruleset {selected_path} hedge_max_hold_days must be a positive whole number")
     return ruleset
 
 
@@ -54,12 +68,13 @@ def configure_ruleset(path: str | Path | None = None) -> dict:
     global RULESET_PATH, RULESET, PARAMETERS
     global ENTRY_DTE, ENTRY_DELTA, REPLACEMENT_DELTA, ALERT_DELTA, THREAT_DELTA
     global CLOSE_REVIEW_DELTA, HEDGE_MAX_CALL_DELTA, HEDGE_MIN_UNTESTED_DELTA
-    global HEDGE_MAX_UNTESTED_DELTA, VOL_SPIKE_RATIO, ROLL_DTE
+    global HEDGE_MAX_UNTESTED_DELTA, HEDGE_MAX_HOLD_DAYS, VOL_SPIKE_RATIO, ROLL_DTE
     global EARLY_REPOSITION_MIN_DTE, EARLY_REPOSITION_MAX_DTE
-    global LONG_REPOSITION_MIN_DTE, LONG_REPOSITION_MAX_DTE, LONG_REPOSITION_DELTA
+    global LONG_REPOSITION_MIN_DTE, LONG_REPOSITION_DELTA
     global EARLY_REPOSITION_MAX_DELTA, EARLY_REPOSITION_MAX_TOTAL_DELTA
     global LOW_DELTA_TRIGGER, LOW_DELTA_REPLACE_BELOW, VOL_WINDOW
     global VOL_BASELINE_WINDOW, CONTRACT_MULTIPLIER, SHARES_PER_CONTRACT
+    global SINGLE_LEG_KEEP_DELTA_MIN, LOW_DELTA_REPLACEMENT_TARGET
 
     selected_path = Path(path) if path is not None else RULESET_PATH
     selected = load_ruleset(selected_path)
@@ -75,12 +90,12 @@ def configure_ruleset(path: str | Path | None = None) -> dict:
     HEDGE_MAX_CALL_DELTA = float(PARAMETERS["hedge_max_call_delta"])
     HEDGE_MIN_UNTESTED_DELTA = float(PARAMETERS["hedge_min_untested_delta"])
     HEDGE_MAX_UNTESTED_DELTA = float(PARAMETERS["hedge_max_untested_delta"])
+    HEDGE_MAX_HOLD_DAYS = int(PARAMETERS["hedge_max_hold_days"])
     VOL_SPIKE_RATIO = float(PARAMETERS["vol_spike_ratio"])
     ROLL_DTE = int(PARAMETERS["roll_dte"])
     EARLY_REPOSITION_MIN_DTE = int(PARAMETERS["early_reposition_min_dte"])
     EARLY_REPOSITION_MAX_DTE = int(PARAMETERS["early_reposition_max_dte"])
     LONG_REPOSITION_MIN_DTE = int(PARAMETERS["long_reposition_min_dte"])
-    LONG_REPOSITION_MAX_DTE = int(PARAMETERS["long_reposition_max_dte"])
     LONG_REPOSITION_DELTA = THREAT_DELTA
     EARLY_REPOSITION_MAX_DELTA = float(PARAMETERS["early_reposition_max_delta"])
     EARLY_REPOSITION_MAX_TOTAL_DELTA = float(PARAMETERS["early_reposition_max_total_delta"])
@@ -90,10 +105,73 @@ def configure_ruleset(path: str | Path | None = None) -> dict:
     VOL_BASELINE_WINDOW = int(PARAMETERS["vol_baseline_window"])
     CONTRACT_MULTIPLIER = int(PARAMETERS["contract_multiplier"])
     SHARES_PER_CONTRACT = int(PARAMETERS["shares_per_contract"])
+    SINGLE_LEG_KEEP_DELTA_MIN = float(PARAMETERS["single_leg_keep_delta_min"])
+    LOW_DELTA_REPLACEMENT_TARGET = float(PARAMETERS["low_delta_replacement_target"])
     return RULESET
 
 
 configure_ruleset()
+
+
+def _easter_sunday(year: int) -> date:
+    """Return Gregorian Easter Sunday, used to identify Good Friday expiry shifts."""
+    a = year % 19
+    b, c = divmod(year, 100)
+    d, e = divmod(b, 4)
+    f = (b + 8) // 25
+    g = (b - f + 1) // 3
+    h = (19 * a + b - d - g + 15) % 30
+    i, k = divmod(c, 4)
+    l = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 22 * l) // 451
+    month = (h + l - 7 * m + 114) // 31
+    day = (h + l - 7 * m + 114) % 31 + 1
+    return date(year, month, day)
+
+
+def monthly_expiry_for_month(year: int, month: int) -> date:
+    """Third-Friday standard monthly option expiration, holiday-adjusted to Thursday."""
+    first = date(year, month, 1)
+    days_to_friday = (4 - first.weekday()) % 7
+    expiry = first + timedelta(days=days_to_friday + 14)
+    good_friday = _easter_sunday(year) - timedelta(days=2)
+    market_closed_friday = expiry == good_friday
+    if year >= 2022:
+        juneteenth = date(year, 6, 19)
+        if juneteenth.weekday() == 5:
+            juneteenth -= timedelta(days=1)
+        elif juneteenth.weekday() == 6:
+            juneteenth += timedelta(days=1)
+        market_closed_friday = market_closed_friday or expiry == juneteenth
+    return expiry - timedelta(days=1) if market_closed_friday else expiry
+
+
+def is_monthly_expiry(value: date | str) -> bool:
+    """Whether a date is a standard U.S. equity monthly option expiration."""
+    if isinstance(value, str):
+        normalized = value.replace("-", "")
+        if len(normalized) != 8 or not normalized.isdigit():
+            return False
+        try:
+            expiry = date(int(normalized[:4]), int(normalized[4:6]), int(normalized[6:8]))
+        except ValueError:
+            return False
+    else:
+        expiry = value
+    return expiry == monthly_expiry_for_month(expiry.year, expiry.month)
+
+
+def next_monthly_expiry(on_or_after: date) -> date:
+    """Find the first standard monthly expiry on or after a target date."""
+    year, month = on_or_after.year, on_or_after.month
+    for _ in range(24):
+        expiry = monthly_expiry_for_month(year, month)
+        if expiry >= on_or_after:
+            return expiry
+        month += 1
+        if month == 13:
+            month, year = 1, year + 1
+    raise ValueError(f"Could not find a monthly expiration on or after {on_or_after}")
 
 
 @dataclass(frozen=True)
@@ -119,6 +197,7 @@ def classify_position(
     close_review_delta: float | None = None,
     vol_spike_ratio: float | None = None,
     hedge_max_call_delta: float | None = None,
+    single_leg_keep_delta_min: float | None = None,
 ) -> RuleDecision:
     """Apply the shared precedence rules to a short strangle snapshot."""
     alert_delta = ALERT_DELTA if alert_delta is None else alert_delta
@@ -126,6 +205,10 @@ def classify_position(
     close_review_delta = CLOSE_REVIEW_DELTA if close_review_delta is None else close_review_delta
     vol_spike_ratio = VOL_SPIKE_RATIO if vol_spike_ratio is None else vol_spike_ratio
     hedge_max_call_delta = HEDGE_MAX_CALL_DELTA if hedge_max_call_delta is None else hedge_max_call_delta
+    single_leg_keep_delta_min = (
+        SINGLE_LEG_KEEP_DELTA_MIN
+        if single_leg_keep_delta_min is None else single_leg_keep_delta_min
+    )
     if put_delta is None or call_delta is None:
         return RuleDecision("HOLD", ("model delta unavailable for the short legs",))
 
@@ -145,11 +228,31 @@ def classify_position(
         )
     )
 
-    # Once DTE is 20 or less, a threatened leg is handled by the full-roll
-    # rule before the review-only close condition.  This prevents a late
-    # temporary-review flag from suppressing the scheduled roll.
+    def adjustment_rights(triggered: tuple[str, ...]) -> tuple[tuple[str, ...], str]:
+        """Keep one leg only when its absolute delta clears the configured floor."""
+        if len(triggered) != 1:
+            return ("P", "C"), "both legs are changed because both meet the action condition"
+        right = triggered[0]
+        other_delta = abs_call if right == "P" else abs_put
+        if other_delta < single_leg_keep_delta_min:
+            return ("P", "C"), (
+                f"both legs are changed because the untested leg absolute delta "
+                f"({other_delta:.3f}) is below {single_leg_keep_delta_min:.2f}; "
+                f"tighten it toward {LOW_DELTA_REPLACEMENT_TARGET:.2f}"
+            )
+        return (right,), (
+            f"only the {right} leg is changed; the untested leg absolute delta "
+            f"({other_delta:.3f}) is at least {single_leg_keep_delta_min:.2f} and stays unchanged"
+        )
+
+    # At or below the configured roll threshold, threatened legs are handled
+    # before the review-only close condition.
     if dte <= ROLL_DTE and max_delta >= alert_delta:
-        return RuleDecision("ROLL", (f"DTE is {ROLL_DTE} or less and a short leg is threatened",), ("P", "C"))
+        return RuleDecision(
+            "ROLL",
+            (f"DTE is {ROLL_DTE} or less and a short leg is threatened; roll both legs into the same new expiration",),
+            ("P", "C"),
+        )
 
     if max_delta >= close_review_delta and (vol_spike or strike_breach):
         reasons = [f"short-leg delta is at least {close_review_delta:.2f}"]
@@ -173,9 +276,11 @@ def classify_position(
 
     if abs_put < alert_delta and abs_call < alert_delta and min(abs_put, abs_call) < LOW_DELTA_TRIGGER:
         rights = tuple(right for right, delta in (("P", abs_put), ("C", abs_call)) if delta < LOW_DELTA_REPLACE_BELOW)
+        rights, scope_reason = adjustment_rights(rights)
         return RuleDecision("REPOSITION", (
             f"both short-leg deltas are below {alert_delta:.2f}, but at least one is below {LOW_DELTA_TRIGGER:.2f}",
-            f"tighten only legs below {LOW_DELTA_REPLACE_BELOW:.2f} toward the replacement target",
+            f"tighten only legs below {LOW_DELTA_REPLACE_BELOW:.2f} toward {LOW_DELTA_REPLACEMENT_TARGET:.2f} delta",
+            scope_reason,
         ), rights)
 
     if (
@@ -184,16 +289,28 @@ def classify_position(
         and total_delta < EARLY_REPOSITION_MAX_TOTAL_DELTA
     ):
         rights = tuple(right for right, delta in (("P", abs_put), ("C", abs_call)) if delta >= alert_delta)
+        rights, scope_reason = adjustment_rights(rights)
         return RuleDecision("REPOSITION", (
             f"DTE is above {ROLL_DTE}, so repositioning is preferred over an early full roll",
             f"the threatened leg is between {alert_delta:.2f} and {EARLY_REPOSITION_MAX_DELTA:.2f} delta and combined absolute delta is below {EARLY_REPOSITION_MAX_TOTAL_DELTA:.2f}",
+            scope_reason,
         ), rights)
 
-    if LONG_REPOSITION_MIN_DTE <= dte <= LONG_REPOSITION_MAX_DTE and max_delta >= threat_delta:
+    if dte > LONG_REPOSITION_MIN_DTE and max_delta >= threat_delta:
         rights = tuple(right for right, delta in (("P", abs_put), ("C", abs_call)) if delta >= threat_delta)
+        rights, scope_reason = adjustment_rights(rights)
         return RuleDecision("REPOSITION", (
-            f"DTE is still long ({LONG_REPOSITION_MIN_DTE}-{LONG_REPOSITION_MAX_DTE}) and a short-leg delta is at least {threat_delta:.2f}, so repositioning is preferred over an early full roll",
+            f"DTE is above {LONG_REPOSITION_MIN_DTE} and a short-leg delta is at least {threat_delta:.2f}, so repositioning is preferred over an early full roll",
+            scope_reason,
         ), rights)
 
-    return RuleDecision("HOLD", (f"both short-leg deltas remain below the {alert_delta:.2f} threat threshold",))
+    if max_delta < alert_delta:
+        reason = f"both short-leg deltas remain below the {alert_delta:.2f} alert threshold"
+    else:
+        reason = (
+            f"short-leg delta reached the {alert_delta:.2f} alert threshold "
+            f"(|P|={abs_put:.3f}, |C|={abs_call:.3f}), but no action rule's full "
+            f"conditions were met at {dte} DTE"
+        )
+    return RuleDecision("HOLD", (reason,))
 

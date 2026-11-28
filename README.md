@@ -262,7 +262,7 @@ with `--option-exchange` if a specific venue is required.
 
 **File:** `max_pain_ibkr.py`
 
-Fetches one expiration from IBKR, calculates standard open-interest max pain, and prints either the ten strikes with the lowest aggregate expiration payout or every strike within one standard deviation of the mean strike. Select the report with the required `--payout-report` option: `top10` or `within-1sd`.
+Fetches one standard monthly expiration from IBKR, calculates open-interest max pain, and prints either the ten strikes with the lowest aggregate expiration payout or every strike within one standard deviation of the mean strike. Weekly and daily expiration dates are rejected. Select the report with the required `--payout-report` option: `top10` or `within-1sd`.
 
 Also prints the underlying price and the total expiration payout at each of the closest available strikes strictly below and above that price. If spot equals a strike, it uses the neighboring strikes on either side. Each total uses intrinsic value times open interest and the contract multiplier across the fetched chain. The underlying price follows the selected market-data type, so it may be delayed or frozen. If neither a stock quote nor an option model's underlying price is available, the script reports the nearest-strike totals as unavailable. If there is no fetched strike on one side of spot, that side is reported as unavailable.
 
@@ -305,6 +305,13 @@ read-only indication for each underlying and expiration: `HOLD`,
 Greeks and actual option contracts from the chain, then suggests replacement
 strikes at or below the configured replacement target delta (0.20 by default;
 new entries target 0.25 delta).
+Matching same-ticker stock positions are included in the current delta total.
+If stock shares are present, the recommendation includes closing that position;
+when a new hedge would otherwise be suggested, it recommends repositioning the
+short call instead of adding shares.
+Suggested roll expirations are monthly only. If an existing strangle contains
+a weekly or daily leg, the spot check recommends moving both legs to the next
+monthly expiration unless temporary-close review has priority.
 
 The default market-data type is delayed-frozen (`4`), which is intended for
 use outside regular market hours. Use `--market-data-type 1` when live market
@@ -328,25 +335,25 @@ spot plus or minus the combined put and call premium; outside hours the report
 labels whether it used bid/ask mids or a last/close fallback.
 
 ```powershell
-py -3 .\short_strangle_spot_check.py
-py -3 .\short_strangle_spot_check.py --symbol AAPL --market-data-type 3
 py -3 .\short_strangle_spot_check.py --ruleset .\data\short_strangle_rules_custom.json
+py -3 .\short_strangle_spot_check.py --ruleset .\data\short_strangle_rules_custom.json --symbol AAPL --market-data-type 3
 ```
 
-Both Python scripts accept `--ruleset PATH`. To use one customized ruleset
-for repeated commands in the current PowerShell session, set
-`$env:SHORT_STRANGLE_RULESET = ".\data\short_strangle_rules_custom.json"`.
-The `--ruleset` argument takes precedence over the environment variable.
+The spot-check requires an explicit `--ruleset PATH` on every invocation. The
+text-mode backtester also accepts `--ruleset PATH`; if omitted, it uses the
+repository ruleset or the file selected by `SHORT_STRANGLE_RULESET`.
 
 Rules used by the report:
 
-- 28–40 DTE with a threatened short leg: `REPOSITION` at or above 0.35 delta.
+- More than 28 DTE with a threatened short leg: `REPOSITION` at or above
+  0.35 delta; there is no upper-DTE limit.
 - 21–24 DTE: when the threatened leg is at least 0.25 and below 0.40 delta,
   and combined absolute short-leg delta is below 0.40, recommend `REPOSITION`
   instead of an early full roll.
-- 20 DTE or less with a threatened short leg: `ROLL` the full strangle into
-  the next available expiration, with replacement strikes capped at 0.20
-  absolute delta by default.
+- 20 DTE or less with a threatened short leg: `ROLL` into the next available
+  expiration, replacing both legs into the same new expiration.
+- For `REPOSITION`, keep the untested leg unchanged when its absolute delta is
+  at least 0.15. If it is below 0.15, reposition it too toward 0.25 delta.
 - If both short-leg deltas are below 0.25 and one is below 0.10, recommend
   `REPOSITION` for legs below 0.20 to tighten them toward approximately 0.25
   delta.
@@ -382,14 +389,21 @@ in the same schema.
 The output prints alert events, every estimated option cash-flow row, hedge
 share entries/exits, and total estimated P&L. Daily bars mean fills are
 estimated at the daily close; the result is directional and comparative, not
-execution-accurate. The default ruleset opens a 45-DTE strangle near 0.25
-delta, targets at most 0.20 delta for replacement legs, repositions threatened
-legs from 0.35 delta in the 28-40 DTE window, and rolls at 20 DTE or less when
+execution-accurate. The default ruleset targets a 45-DTE entry on the first
+monthly expiration on or after that target, near 0.25 delta; it targets at
+most 0.20 delta for replacement legs and repositions threatened legs at 0.35
+delta above 28 DTE with no upper limit, and rolls at 20 DTE or less when
 a leg reaches the 0.25 alert delta. It also includes early-reposition, hedge,
 low-delta, and temporary-close-review conditions shared with the live spot
 check. Python scripts load the repository JSON automatically; command-line
 options can override supported defaults for individual runs. The final daily
-bar is reserved for closing positions.
+bar is reserved for closing positions. A stock hedge cannot be increased while
+open. The backtester exits it on a daily-close retracement from its post-entry
+high, before an option roll/reposition/close, or after the configured maximum
+number of trading bars (three by default). If price continues higher from the
+hedge entry while the short call remains threatened, or the call is still
+threatened at the time limit, it closes the stock hedge and repositions the
+option combo instead.
 
 **HTML backtester:** `short_strangle_backtest.html` loads the same ticker CSV
 and `short_strangle_rules.json` in the browser. Select the JSON with the page
