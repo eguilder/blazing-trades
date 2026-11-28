@@ -1,27 +1,54 @@
 # Blazing Trades
 
-A collection of options trading tools covering OPEX analysis and live Greeks overlays for DeGiro.
+A collection of tools for downloading IBKR market data, inspecting option positions, researching short strangles and monthly expirations, and reporting realized P&L.
 
 ---
 
-# Project Structure
+## Project structure
 
 ```text
-├── max_pain_ibkr.py                 # IBKR option-chain max pain calculator
-├── opex_spot.py                     # OPEX data pipeline
-├── opex_spot.html                   # OPEX dashboard
-├── greeks_service.py                # Greeks API server (Flask + IBKR)
-├── ibkr_option_greeks.py            # IBKR option position Greeks summary
-├── ibkr_historical.py                # IBKR historical OHLCV downloader
-├── DeGiro-Greeks-Overlay-1.0.user.js     # Tampermonkey script — live Greeks
-├── DeGiro-Options-Month-Buttons.user.js  # Tampermonkey script — expiry filter
-├── pl_report.py                     # Realized P&L report from broker CSV
+├── ibkr_historical.py                   # Download IBKR historical stock candles
+├── ibkr_option_greeks.py                # Summarize IBKR option positions and Greeks
+├── max_pain_ibkr.py                     # Calculate monthly option max pain
+├── greeks_service.py                    # Serve option Greeks for the DeGiro overlay
+├── DeGiro-Greeks-Overlay-1.0.user.js     # Show Greeks on the DeGiro portfolio page
+├── DeGiro-Options-Month-Buttons.user.js  # Filter DeGiro options by expiration month
+├── opex_spot.py                         # Build the monthly expiration study CSV
+├── opex_spot.html                       # Explore expiration ranges and implied moves
+├── opex_study_results.csv               # Example input for the OPEX dashboard
+├── short_strangle_spot_check.py         # Review current short strangles through IBKR
+├── short_strangle_rules.py              # Load shared rules and classify positions
+├── short_strangle_backtest.py           # Run the daily OHLC backtest in the terminal
+├── short_strangle_backtest.html         # Edit rules and explore a backtest in the browser
+├── short_strangle_monte_carlo.py        # Search for cost-aware backtest rulesets
+├── pl_report.py                         # Report realized P&L from broker CSV exports
+├── data/
+│   ├── short_strangle_rules.json        # Default strategy rules
+│   ├── short_strangle_rules_mpwr.json   # Customized MPWR rules
+│   ├── mpwr_1d_refined_rules.json       # Saved cost-aware optimizer result
+│   └── mpwr_1d_risk_roll_rules.json     # MPWR variant that rolls at 0.40 absolute delta
+├── tests/
+│   ├── test_premium_calculation.py      # Premium signs, intrinsic value, and scaling
+│   ├── test_short_strangle_backtest.py  # Pricing, strike selection, and reporting
+│   └── test_short_strangle_spot_check.py # Decisions, estimates, and position grouping
+├── requirements.txt                    # Shared Python dependencies
 └── README.md
 ```
 
+## Getting started
+
+Install the shared dependencies with `python -m pip install -r requirements.txt`.
+Install `openpyxl` separately if you want Excel output from `pl_report.py`.
+IBKR tools need TWS or IB Gateway with API access enabled. The OPEX pipeline
+uses Yahoo Finance, and the backtest and optimizer work from local files.
+
+The two HTML pages use Plotly from a CDN and read their inputs through file
+pickers. Download ticker data separately with `ibkr_historical.py` and keep
+strategy rulesets under `data/`.
+
 ---
 
-# IBKR Historical OHLCV
+## IBKR Historical OHLCV
 
 **File:** `ibkr_historical.py`
 
@@ -36,21 +63,30 @@ default, and regular trading hours are used unless `--include-extended-hours`
 is supplied.
 
 ```powershell
+py -3 .\ibkr_historical.py MPWR 1y 1d --output .\data\mpwr_1d.csv
 py -3 .\ibkr_historical.py AAPL 2y 5m --output .\data\aapl_5m.csv
 py -3 .\ibkr_historical.py MSFT 1y 1h --market-data-type 1 --include-extended-hours
 ```
 
 The script chunks requests to fit IBKR historical-data limits and deduplicates
-overlapping boundary candles. Large multi-year minute-bar downloads can take a
+overlapping boundary candles. The CSV contains `timestamp`, `open`, `high`, `low`,
+`close`, `volume`, `average`, and `bar_count`. Use `1d` for either short-strangle
+backtester or the optimizer. Large multi-year minute-bar downloads can take a
 long time because IBKR applies historical-request pacing limits.
 
 ---
 
-# Section 1 — OPEX Range Dashboard
+## Section 1 — OPEX Range Dashboard
 
-Analyses historical spot ranges during monthly expiration weeks and models the forward implied move for the next OPEX.
+### Data pipeline (`opex_spot.py`)
 
-## Usage
+Downloads stock candles and listed option chains from Yahoo Finance. It samples
+standard monthly expiration weeks over a configurable 12-month lookback and
+calculates the next monthly expiration's implied move using the near-the-money
+call and put premiums. Edit `TICKERS`, `NUM_MONTHS`, or `OUTPUT_CSV` in the
+script to change the defaults.
+
+### Usage
 
 **Step 1** — Run the pipeline:
 
@@ -61,15 +97,19 @@ python opex_spot.py
 
 This generates `opex_study_results.csv`.
 
-**Step 2** — Open `opex_spot.html` in your browser and upload the CSV.
+### Browser dashboard (`opex_spot.html`)
 
-## What It Shows
+Open the page in your browser, select the generated CSV, and choose a ticker
+to view its historical ranges and implied move. You can use the repository's
+`opex_study_results.csv` to open the dashboard without regenerating the data.
+
+### What It Shows
 
 | Column | Description |
 |---|---|
 | `week_high` / `week_low` | Realized weekly spot range |
 | `range_percent` | Weekly range normalized |
-| `expiration_close` | Friday expiration close |
+| `expiration_close` | Close on the monthly expiration date |
 | `close_position_in_range` | Where price closed within the range |
 | `expected_move` | ATM call + put premium |
 | `implied_upper` / `implied_lower` | Implied move bounds |
@@ -78,22 +118,22 @@ This generates `opex_study_results.csv`.
 
 OI strikes are filtered to `spot ± (2 × expected move)` to keep analysis near-the-money.
 
-## Supported Underlyings
+### Supported Underlyings
 
-TSLA, NVDA, QCOM, MU, INTC, AAPL, META, AMZN, MSFT, AMD, RKLB — configurable in `opex_spot.py`.
+MSTR, NVDA, MPWR, MU, INTC, AAPL, META, AMZN, MSFT, AMD, RKLB, SOXX, QQQ, and SPY by default.
 
 ---
 
-# Section 2 — DeGiro Options Tools
+## Section 2 — DeGiro Options Tools
 
 Two Tampermonkey userscripts that enhance the DeGiro portfolio page with options-specific features.
 
-## Requirements
+### Requirements
 
 - [Tampermonkey](https://www.tampermonkey.net/) browser extension
 - Both scripts are scoped to `https://trader.degiro.nl/trader/#/portfolio/assets`
 
-## Installation
+### Installation
 
 1. Open the raw userscript URL in your browser:
    - [DeGiro Options Month Buttons](https://raw.githubusercontent.com/eguilder/blazing-trades/main/DeGiro-Options-Month-Buttons.user.js)
@@ -105,7 +145,7 @@ If an existing manually pasted script does not detect updates, remove that Tampe
 
 ---
 
-## Script 1 — DeGiro Options Month Buttons
+### Script 1 — DeGiro Options Month Buttons
 
 **File:** `DeGiro-Options-Month-Buttons.user.js`
 
@@ -119,13 +159,13 @@ The active filter is highlighted in green. The button bar updates automatically 
 
 ---
 
-## Script 2 — DeGiro Greeks Overlay
+### Script 2 — DeGiro Greeks Overlay
 
 **File:** `DeGiro-Greeks-Overlay-1.0.user.js`
 
 Fetches live option Greeks from a local IBKR-connected API server (`greeks_service.py`) and overlays them directly onto the DeGiro portfolio table.
 
-### What It Adds
+#### What It Adds
 
 **Table columns** (inserted after Total P/L):
 
@@ -151,16 +191,25 @@ The strike/spot bar uses a separate IBKR stock quote request in live mode
 IBKR market-data subscription for the underlying is required; without one,
 the service falls back to delayed data and marks the quote as delayed.
 
-### Greeks Service Setup
+### Greeks API service (`greeks_service.py`)
 
-The script requires `greeks_service.py` to be running locally:
+The overlay sends its DeGiro option rows to this Flask service. The service maps
+underlying identifiers to IBKR contracts, batches requests, and caches recent
+quote results. Start it before opening the overlay.
 
 ```bash
 pip install -r requirements.txt
 python greeks_service.py
 ```
 
-IBKR TWS or Gateway must be running with API access enabled on port `7496`.
+The service connects to IBKR at `127.0.0.1:7496` with client ID `777` by default.
+Set `IB_HOST`, `IB_PORT`, or `IB_CLIENT_ID` to change the connection. Flask
+listens on all interfaces on port `5000`.
+
+| Endpoint | Behavior |
+|---|---|
+| `GET /health` | Returns the current IBKR connection status. |
+| `POST /greeks` | Accepts an array of positions with `underlying`, `expiry`, `strike`, and `right`. Optional `qty` defaults to one, and `rowId` associates a response with its source row. Returns Greeks, spot, premium, and portfolio theta data when available. |
 
 On Windows, Python 3.14+ also works when the dependencies are installed into
 that interpreter:
@@ -184,7 +233,7 @@ Configure the API host in the script:
 const API_URL = 'http://127.0.0.1:5000/greeks';
 ```
 
-### Supported Underlyings
+#### Supported Underlyings
 
 Configured in `greeks_service.py`:
 
@@ -199,7 +248,7 @@ Add further underlyings by extending the `UNDERLYINGS` dict in `greeks_service.p
 
 ---
 
-# Section 3 - IBKR Option Greeks Summary
+## Section 3 - IBKR Option Greeks Summary
 
 **File:** `ibkr_option_greeks.py`
 
@@ -214,7 +263,7 @@ are positive (premium received) and long positions are negative (premium paid).
 subtracts intrinsic value first; it is scaled by the option multiplier and
 broken down by expiration month.
 
-## Usage
+### Usage
 
 ```powershell
 pip install -r requirements.txt
@@ -226,7 +275,7 @@ script connects to `127.0.0.1:7496`, uses delayed market data, and starts with
 client id `778` so it does not collide with `greeks_service.py`, which defaults
 to `777`.
 
-## Options
+### Options
 
 | Flag | Default | Description |
 |---|---:|---|
@@ -258,7 +307,7 @@ with `--option-exchange` if a specific venue is required.
 
 ---
 
-# Section 4 - IBKR Option Max Pain
+## Section 4 - IBKR Option Max Pain
 
 **File:** `max_pain_ibkr.py`
 
@@ -289,7 +338,7 @@ The script automatically uses IBKR trading classes `ASL` for ASML and `ADY` for 
 
 TWS or IB Gateway must be running with API access enabled. Use `--market-data-type 1` for live data when the account has the required subscriptions. The default connection is `127.0.0.1:7496` with client id `779`; override with `--host`, `--port`, and `--client-id`.
 
-# Section 5 — Short-Strangle Spot Check
+## Section 5 — Short-Strangle Spot Check
 
 **File:** `short_strangle_spot_check.py`
 
@@ -301,9 +350,11 @@ rules. In the HTML backtester, select a ruleset using **Load shared ruleset JSON
 Reads short call/put pairs from the current IBKR portfolio and prints a
 read-only indication for each underlying and expiration: `HOLD`,
 `REPOSITION`, `ROLL`, `HEDGE`, or `TEMPORARY_CLOSE_REVIEW`. It requests IBKR model
-Greeks and actual option contracts from the chain, then suggests replacement
-strikes at or below the configured replacement target delta (0.20 by default;
-new entries target 0.25 delta).
+Greeks and scans all listed strikes for the selected expiry and option side
+in batches. Replacement strikes must be at or below the applicable absolute
+delta target, normally 0.20 with the default ruleset. If no strike qualifies,
+the report distinguishes missing contracts, unavailable deltas, and deltas
+above the target.
 Matching same-ticker stock positions are included in the current delta total.
 If stock shares are present, the recommendation includes closing that position;
 when a new hedge would otherwise be suggested, it recommends repositioning the
@@ -317,10 +368,9 @@ use outside regular market hours. Use `--market-data-type 1` when live market
 data is available, or `3` for delayed data. Contract definitions and
 model Greeks must still be available through TWS/Gateway.
 
-When the market is closed and IBKR provides last option closes, spot, and
-historical volatility but no option `modelGreeks` tick, the script explicitly
-falls back to a Black-Scholes delta estimate using those IBKR values. The
-report labels this fallback so it is not confused with live option Greeks.
+When IBKR supplies an underlying price and historical volatility but no
+usable option Greeks, the script can estimate delta and theta with
+Black–Scholes. The report labels estimated deltas.
 
 For `ROLL` and `REPOSITION` decisions, it also estimates cash flow from valid
 bid/ask mids: buying back the current short leg is a debit and selling the
@@ -342,20 +392,19 @@ The spot-check requires an explicit `--ruleset PATH` on every invocation. The
 text-mode backtester also accepts `--ruleset PATH`; if omitted, it uses the
 repository ruleset or the file selected by `SHORT_STRANGLE_RULESET`.
 
-Rules used by the report:
+Default decision thresholds:
 
 - More than 28 DTE with a threatened short leg: `REPOSITION` at or above
   0.35 delta; there is no upper-DTE limit.
-- 21–24 DTE: when the threatened leg is at least 0.25 and below 0.40 delta,
-  and combined absolute short-leg delta is below 0.40, recommend `REPOSITION`
-  instead of an early full roll.
+- 21–24 DTE: early `REPOSITION` qualifies when a leg reaches 0.25 absolute
+  delta. The rule uses the per-leg alert threshold without an upper delta cap.
 - 20 DTE or less with a threatened short leg: `ROLL` into the next available
   expiration, replacing both legs into the same new expiration.
 - For `REPOSITION`, keep the untested leg unchanged when its absolute delta is
   at least 0.15. If it is below 0.15, reposition it too toward 0.25 delta.
 - If both short-leg deltas are below 0.25 and one is below 0.10, recommend
-  `REPOSITION` for legs below 0.20 to tighten them toward approximately 0.25
-  delta.
+  `REPOSITION` for legs below 0.20. The replacement target depends on the leg's
+  current delta and the configured single-leg keep threshold.
 - If the short call is above 0.25 but no higher than 0.35 delta, the short put
   is the untested leg with delta between 0.20 and 0.35 inclusive, and IV is
   not spiked, recommend `HEDGE` by buying stock to offset the short call
@@ -367,7 +416,7 @@ Rules used by the report:
 The script is stateless and does not write files, send notifications, schedule
 jobs, or submit orders.
 
-# Section 6 — Short-Strangle Daily-Bar Backtest
+## Section 6 — Short-Strangle Daily-Bar Backtest
 
 **File:** `short_strangle_backtest.py`
 
@@ -382,11 +431,10 @@ py -3 .\short_strangle_backtest.py .\data\mpwr_1d.csv --start 2025-11-04 --end 2
 py -3 .\short_strangle_backtest.py .\data\mpwr_1d.csv --ruleset .\data\short_strangle_rules_mpwr.json
 ```
 
-The HTML page exports customized settings as `short_strangle_rules_custom.json`
-in the same schema. Save exported rulesets under `data/` when adding them to the repository.
-
-The output prints alert events, every estimated option cash-flow row, hedge
-share entries/exits, and total estimated P&L. Daily bars mean fills are
+The output lists estimated option fills, stock hedge entries and exits, total
+estimated P&L, and the busiest dates by ledger row count. A full roll has four
+option rows for the two buybacks and their two replacements. The terminal report's
+running P&L column reflects cumulative cash flows on closing rows. Daily bars mean fills are
 estimated at the daily close; the result is directional and comparative, not
 execution-accurate. The default ruleset targets a 45-DTE entry on the first
 monthly expiration on or after that target, near 0.25 delta; it targets at
@@ -404,17 +452,64 @@ hedge entry while the short call remains threatened, or the call is still
 threatened at the time limit, it closes the stock hedge and repositions the
 option combo instead.
 
-**HTML backtester:** `short_strangle_backtest.html` loads the same ticker CSV
-and a ruleset such as `data/short_strangle_rules.json` in the browser. Select the JSON with the page
-button before running; local HTML pages cannot reliably read neighboring files
-automatically. After editing values, use **Download customized ruleset JSON**
-to save them for later use by the page or either Python script.
+### Browser backtester (`short_strangle_backtest.html`)
 
-# Section 7 — Realized P&L Report
+Open the HTML page and choose a daily OHLC file under **Ticker data CSV**. Click
+**Load shared ruleset JSON** and select a file from `data/`. Set the synthetic
+strike increment and risk-free rate if needed, then click **Run backtest**. You
+can edit rules in the page and rerun without editing the source JSON. Use
+**Download customized ruleset JSON** to export your changes in the same
+schema. Save exports under `data/` when adding them to the repository.
+
+- The **PnL chart** shows daily realized plus estimated unrealized P&L, with
+  separate markers for opens and closes. Hover over a day or fill for details.
+- The **OHLC chart** shares the selected date window and shows open strikes
+  and trade markers. Hover over a price bar for the prior-close change, open
+  contract value, position delta and theta, and running total P&L. The range
+  slider keeps the full dataset visible.
+- The **Trades table** lists each fill, cash flow, realized P&L for closed
+  positions, total end-of-day P&L, and the most active dates.
+
+### Shared rules module (`short_strangle_rules.py`)
+
+This module validates ruleset JSON, classifies option positions, and provides
+the U.S. monthly expiration calendar. It has no standalone command. Python
+tools use it directly, and the HTML backtester reads the same JSON schema.
+
+Rulesets contain `schema_version`, `name`, and `parameters`. The early
+reposition window includes both DTE boundaries, while the long reposition rule
+starts strictly above its boundary. Older upper delta cap settings are
+ignored. Optional `risk_reposition_delta` and `risk_roll_delta` add decisions
+based on either leg's absolute delta. The risk roll replaces both legs in a
+later monthly expiration. Saved optimizer results can also include metrics in
+`optimization_result`.
+
+### Monte Carlo optimizer (`short_strangle_monte_carlo.py`)
+
+Run the optimizer with a daily OHLC CSV, a count of evaluations, and the
+required starting ruleset. It evaluates the starting ruleset first and then
+samples nearby parameter values. It aligns the early window to start one day
+above the roll cutoff and the long window to start after the early window.
+
+```powershell
+py -3 .\short_strangle_monte_carlo.py .\data\mpwr_1d.csv 500 --ruleset .\data\short_strangle_rules_mpwr.json --cost-per-trade 175
+```
+
+The selection score is gross P&L minus estimated fill costs and gross maximum
+daily drawdown. Each ledger row counts as one fill. `--cost-per-trade` defaults
+to 100 in P&L currency units. The script prints the winning P&L, drawdown,
+and fill count and saves a loadable `<csv_stem>_best_rules.json` beside the CSV.
+If that would overwrite the input ruleset, it saves
+`<csv_stem>_refined_rules.json` instead. Results measure fit on the supplied
+sample and use estimated fills.
+
+## Section 7 — Realized P&L Report
+
+**File:** `pl_report.py`
 
 Generates a realized P&L report from a broker CSV export (e.g. DeGiro transaction history). Produces a per-product, per-month breakdown using FIFO lot matching.
 
-## Usage
+### Usage
 
 ```bash
 pip install pandas openpyxl
@@ -427,7 +522,7 @@ python pl_report.py trades.csv [--details] [--write] [--output report.xlsx]
 | `--write` | Save Excel report to `<input_stem>_PL_Report.xlsx` |
 | `--output PATH` | Save Excel report to a custom path (implies `--write`) |
 
-## How It Works
+### How It Works
 
 **Input:** Auto-detects CSV encoding (`utf-8`, `latin1`, `cp1252`) and delimiter (`,`, `;`, `tab`, `|`), so broker exports work without manual cleanup.
 
@@ -443,8 +538,19 @@ python pl_report.py trades.csv [--details] [--write] [--output report.xlsx]
 
 Always printed to the console. Use `--write` or `--output` to also export an Excel file with all three views as separate sheets.
 
+## Test scripts
+
+The tests use local fixtures and do not require a running broker connection.
+Run them from the repository root with `python -m unittest discover -s tests`.
+
+| Script | Coverage |
+|---|---|
+| `tests/test_premium_calculation.py` | Signed premium for long and short options, intrinsic value, and multiplier handling. |
+| `tests/test_short_strangle_backtest.py` | Modeled Greeks, strike selection, signed combo delta, and the active-day summary. |
+| `tests/test_short_strangle_spot_check.py` | Position decisions and grouping, volatility and breach helpers, and replacement strike and implied-move calculations. |
+
 ---
 
-# Disclaimer
+## Disclaimer
 
 For research and analytical purposes only. Not financial advice. Options trading involves significant risk.
