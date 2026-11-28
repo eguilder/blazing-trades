@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import hashlib
 import json
 import math
 import random
@@ -26,8 +27,8 @@ DEFAULT_COST_PER_TRADE = 100.0
 
 
 FLOAT_BOUNDS = {
-    "entry_delta": (0.15, 0.35),
-    "replacement_delta": (0.10, 0.30),
+    "entry_delta": (0.10, 0.35),
+    "replacement_delta": (0.07, 0.30),
     "alert_delta": (0.18, 0.40),
     "threat_delta": (0.25, 0.55),
     "close_review_delta": (0.35, 0.65),
@@ -35,18 +36,18 @@ FLOAT_BOUNDS = {
     "hedge_min_untested_delta": (0.10, 0.30),
     "hedge_max_untested_delta": (0.25, 0.50),
     "vol_spike_ratio": (0.95, 2.00),
-    "low_delta_trigger": (0.05, 0.18),
+    "low_delta_trigger": (0.03, 0.18),
     "low_delta_replace_below": (0.12, 0.30),
     "single_leg_keep_delta_min": (0.08, 0.25),
     "low_delta_replacement_target": (0.15, 0.35),
 }
 
 INTEGER_BOUNDS = {
-    "entry_dte": (35, 60),
-    "roll_dte": (10, 28),
-    "early_reposition_max_dte": (21, 33),
+    "entry_dte": (28, 70),
+    "roll_dte": (7, 35),
+    "early_reposition_max_dte": (18, 45),
     "hedge_max_hold_days": (1, 5),
-    "vol_window": (20, 45),
+    "vol_window": (15, 60),
 }
 
 FLOAT_STEPS = {
@@ -74,10 +75,23 @@ INTEGER_STEPS = {
     "vol_baseline_window": 8,
 }
 
+SEARCH_GROUPS = {
+    "entry": ("entry_dte", "entry_delta", "replacement_delta", "low_delta_replacement_target"),
+    "timing": ("entry_dte", "roll_dte", "early_reposition_max_dte", "alert_delta", "threat_delta"),
+    "volatility": ("vol_window", "vol_baseline_window", "vol_spike_ratio", "close_review_delta"),
+    "management": (
+        "alert_delta", "threat_delta", "hedge_max_call_delta", "hedge_min_untested_delta",
+        "hedge_max_untested_delta", "hedge_max_hold_days", "low_delta_trigger",
+        "low_delta_replace_below", "single_leg_keep_delta_min",
+    ),
+}
+SEARCH_CYCLE = ("local", "entry", "local", "timing", "local", "volatility",
+                "local", "management", "restart", "restart")
+
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Search nearby short-strangle rulesets against a daily OHLC dataset."
+        description="Search short-strangle rulesets against a daily OHLC dataset."
     )
     parser.add_argument("csv", type=Path, help="Daily OHLC CSV from ibkr_historical.py")
     parser.add_argument("iterations", type=int, help="Number of rulesets to evaluate, including the starting ruleset")
@@ -86,6 +100,11 @@ def parse_args() -> argparse.Namespace:
         "--cost-per-trade", type=float, default=DEFAULT_COST_PER_TRADE,
         help="Estimated cost per ledger fill in PnL currency units (default: %(default)g)",
     )
+    parser.add_argument(
+        "--align-dte", action="store_true",
+        help="Make generated candidates' DTE windows contiguous after evaluating the supplied ruleset",
+    )
+    parser.add_argument("--seed", type=int, default=1729, help="Random search seed (default: %(default)s)")
     args = parser.parse_args()
     if args.iterations < 1:
         parser.error("iterations must be at least 1")
@@ -98,17 +117,25 @@ def clamp(value: float, bounds: tuple[float, float]) -> float:
     return min(bounds[1], max(bounds[0], value))
 
 
-def align_reposition_windows(parameters: dict) -> None:
-    """Cover every DTE above the roll cutoff with adjacent reposition windows."""
-    early_start = int(parameters["roll_dte"]) + 1
+def align_reposition_windows(parameters: dict, dte_gaps: tuple[int, int] = (0, 0)) -> None:
+    """Rebuild reposition boundaries using the selected gaps."""
+    before_early, after_early = dte_gaps
+    early_start = max(1, int(parameters["roll_dte"]) + 1 + before_early)
     early_end = max(early_start, int(parameters["early_reposition_max_dte"]))
     parameters["early_reposition_min_dte"] = early_start
     parameters["early_reposition_max_dte"] = early_end
     # Early includes its upper bound. The shared long rule applies strictly above it.
-    parameters["long_reposition_min_dte"] = early_end
+    parameters["long_reposition_min_dte"] = max(1, early_end + after_early)
 
 
-def normalize_parameters(parameters: dict, bar_count: int) -> dict:
+def reposition_gaps(parameters: dict) -> tuple[int, int]:
+    return (
+        int(parameters["early_reposition_min_dte"]) - int(parameters["roll_dte"]) - 1,
+        int(parameters["long_reposition_min_dte"]) - int(parameters["early_reposition_max_dte"]),
+    )
+
+
+def normalize_parameters(parameters: dict, bar_count: int, dte_gaps: tuple[int, int]) -> dict:
     """Round candidates and keep related rule thresholds logically ordered."""
     result = copy.deepcopy(parameters)
     for key, bounds in FLOAT_BOUNDS.items():
@@ -117,15 +144,15 @@ def normalize_parameters(parameters: dict, bar_count: int) -> dict:
     for key, bounds in INTEGER_BOUNDS.items():
         result[key] = int(round(clamp(float(result[key]), bounds)))
 
-    max_window = max(20, min(45, bar_count - 7))
-    result["vol_window"] = int(clamp(result["vol_window"], (20, max_window)))
+    min_window, max_window = INTEGER_BOUNDS["vol_window"]
+    result["vol_window"] = int(clamp(result["vol_window"], (min_window, min(max_window, bar_count - 7))))
     max_baseline = bar_count - 2
     result["vol_baseline_window"] = int(clamp(
         result["vol_baseline_window"],
         (result["vol_window"] + 5, max_baseline),
     ))
 
-    align_reposition_windows(result)
+    align_reposition_windows(result, dte_gaps)
 
     result["threat_delta"] = round(max(result["threat_delta"], result["alert_delta"] + 0.02), 2)
     result["close_review_delta"] = round(max(result["close_review_delta"], result["alert_delta"] + 0.05), 2)
@@ -157,13 +184,14 @@ def mutate(
     rng: random.Random,
     radius: float,
     bar_count: int,
-    broad_jump: bool,
+    pattern: str,
+    align_dte: bool,
 ) -> dict:
     candidate = copy.deepcopy(parent)
     keys = list(FLOAT_BOUNDS) + list(INTEGER_BOUNDS) + ["vol_baseline_window"]
 
-    if broad_jump:
-        changed = rng.sample(keys, rng.randint(4, min(9, len(keys))))
+    if pattern != "local":
+        changed = rng.sample(keys, rng.randint(12, len(keys))) if pattern == "restart" else SEARCH_GROUPS[pattern]
         for key in changed:
             bounds = (
                 FLOAT_BOUNDS.get(key)
@@ -184,7 +212,12 @@ def mutate(
                 candidate[key] += rng.randint(-max(1, round(step * radius)), max(1, round(step * radius)))
                 candidate[key] = int(min(high, max(low, candidate[key])))
 
-    return normalize_parameters(candidate, bar_count)
+    gaps = reposition_gaps(parent)
+    if align_dte:
+        gaps = (0, 0)
+    elif pattern in {"timing", "restart"}:
+        gaps = rng.randint(0, 12), rng.randint(0, 12)
+    return normalize_parameters(candidate, bar_count, gaps)
 
 
 def build_args(csv_path: Path, ruleset_path: Path, parameters: dict) -> SimpleNamespace:
@@ -293,6 +326,10 @@ def evaluate(
     trade_count = len(trades)
     trade_cost = trade_count * cost_per_trade
     net_pnl = total_pnl - trade_cost
+    trade_pattern = tuple(
+        (t.day, t.action, t.leg, t.expiry, t.strike, round(abs(t.cash_flow / t.spot)) if t.leg == "STOCK" else 1)
+        for t in trades
+    )
     return {
         "total_pnl": total_pnl,
         "net_pnl": net_pnl,
@@ -300,6 +337,7 @@ def evaluate(
         "score": net_pnl - drawdown,
         "trades": trade_count,
         "trade_cost": trade_cost,
+        "trade_pattern": hashlib.blake2b(repr(trade_pattern).encode(), digest_size=16).digest(),
         "candidate": candidate_ruleset,
     }
 
@@ -324,57 +362,59 @@ def main() -> int:
         output_path = csv_path.with_name(f"{csv_path.stem}_refined_rules.json")
     print(f"Starting ruleset: {starting_path}")
     print(f"Estimated cost per trade row: {cli.cost_per_trade:,.2f}")
-    rng = random.Random(1729)
+    print(f"Search seed: {cli.seed}. Mixing local changes, grouped changes, and broad restarts.")
+    if cli.align_dte:
+        print("Generated candidates use contiguous DTE windows.")
+    rng = random.Random(cli.seed)
 
     best = None
     best_pnl_result = None
     lowest_drawdown_result = None
-    elite: list[dict] = []
+    elite: dict[bytes, dict] = {}
     seen = set()
+    trade_patterns = set()
     radius = 1.0
     stagnation = 0
 
     with tempfile.TemporaryDirectory(prefix="short_strangle_mc_") as temporary_directory:
         temporary_ruleset = Path(temporary_directory) / "candidate_rules.json"
-        initial_parameters = base_parameters.copy()
-        align_reposition_windows(initial_parameters)
-        if initial_parameters != base_parameters:
-            early_start = initial_parameters["early_reposition_min_dte"]
-            early_end = initial_parameters["early_reposition_max_dte"]
-            print(f"Aligned starting DTE windows: early {early_start}–{early_end}, long {early_end + 1}+.")
-        seen.add(fingerprint(initial_parameters))
-        best = evaluate(csv_path, bars, initial_parameters, base_ruleset, temporary_ruleset, cli.cost_per_trade)
-        best["parameters"] = initial_parameters
+        seen.add(fingerprint(base_parameters))
+        best = evaluate(csv_path, bars, base_parameters, base_ruleset, temporary_ruleset, cli.cost_per_trade)
+        best["parameters"] = base_parameters
         best_pnl_result = best
         lowest_drawdown_result = best
-        elite.append(best)
+        elite[best["trade_pattern"]] = best
+        trade_patterns.add(best["trade_pattern"])
         print(
             f"Evaluation 1/{cli.iterations} (starting ruleset): "
-            f"PnL {best['total_pnl']:,.2f}, max drawdown {best['max_drawdown']:,.2f}, "
+            f"gross PnL {best['total_pnl']:,.2f}, net PnL {best['net_pnl']:,.2f}, "
+            f"max drawdown {best['max_drawdown']:,.2f}, "
             f"trade rows {best['trades']}, score {best['score']:,.2f}"
         )
 
         for iteration in range(2, cli.iterations + 1):
-            broad_jump = stagnation >= 35 and rng.random() < 0.30
-            parent = best["parameters"]
-            if len(elite) > 1 and rng.random() < 0.20:
-                parent = rng.choice(elite[: min(5, len(elite))])["parameters"]
-
-            for _ in range(300):
-                candidate = mutate(parent, rng, radius, len(bars), broad_jump)
+            pattern = SEARCH_CYCLE[(iteration - 2) % len(SEARCH_CYCLE)]
+            for attempt in range(300):
+                parent = base_parameters if pattern == "restart" else rng.choice(list(elite.values()))["parameters"]
+                candidate = mutate(parent, rng, radius, len(bars), pattern, cli.align_dte)
                 key = fingerprint(candidate)
                 if key not in seen:
                     seen.add(key)
                     break
+                # Escape a neighborhood that has already been sampled.
+                if attempt == 19:
+                    pattern = "restart"
             else:
-                candidate = normalize_parameters(base_parameters, len(bars))
-                key = fingerprint(candidate)
-                if key in seen:
-                    raise RuntimeError("Could not generate a new ruleset candidate.")
-                seen.add(key)
+                raise RuntimeError("Could not generate a new ruleset candidate.")
 
             result = evaluate(csv_path, bars, candidate, base_ruleset, temporary_ruleset, cli.cost_per_trade)
             result["parameters"] = candidate
+            ledger = result["trade_pattern"]
+            trade_patterns.add(ledger)
+            if ledger not in elite or result_rank(result) > result_rank(elite[ledger]):
+                elite[ledger] = result
+                if len(elite) > 16:
+                    del elite[min(elite, key=lambda key: result_rank(elite[key]))]
             if result["total_pnl"] > best_pnl_result["total_pnl"]:
                 best_pnl_result = result
             if result["max_drawdown"] < lowest_drawdown_result["max_drawdown"]:
@@ -384,9 +424,6 @@ def main() -> int:
                 best = result
                 stagnation = 0
                 radius = max(0.55, radius * 0.93)
-                elite.append(result)
-                elite.sort(key=result_rank, reverse=True)
-                elite = elite[:5]
             else:
                 stagnation += 1
                 if stagnation % 15 == 0:
@@ -396,8 +433,9 @@ def main() -> int:
             if iteration % report_every == 0 or iteration == cli.iterations:
                 print(
                     f"Evaluation {iteration}/{cli.iterations}: best score {best['score']:,.2f} "
-                    f"(net PnL {best['net_pnl']:,.2f}, max drawdown {best['max_drawdown']:,.2f}, "
-                    f"trade rows {best['trades']})"
+                    f"(gross PnL {best['total_pnl']:,.2f}, net PnL {best['net_pnl']:,.2f}, "
+                    f"max drawdown {best['max_drawdown']:,.2f}, "
+                    f"trade rows {best['trades']}); {len(trade_patterns):,} distinct trade ledgers"
                 )
 
     output_ruleset = copy.deepcopy(best["candidate"])
@@ -405,6 +443,8 @@ def main() -> int:
     output_ruleset["optimization_result"] = {
         "dataset": csv_path.name,
         "evaluations": cli.iterations,
+        "search_seed": cli.seed,
+        "distinct_trade_ledgers": len(trade_patterns),
         "starting_ruleset": starting_path.name,
         "objective": "maximize gross PnL minus estimated trade costs and gross maximum daily-close drawdown",
         "total_pnl": round(best["total_pnl"], 2),
@@ -424,6 +464,7 @@ def main() -> int:
     print(f"Gross max drawdown: {best['max_drawdown']:,.2f}")
     print(f"Selection score: {best['score']:,.2f}  (net PnL - gross max drawdown)")
     print(f"Trade rows:      {best['trades']}")
+    print(f"Distinct trade ledgers: {len(trade_patterns):,} of {cli.iterations:,} evaluations")
     print(f"Best gross PnL:  {best_pnl_result['total_pnl']:,.2f}")
     print(f"Lowest drawdown: {lowest_drawdown_result['max_drawdown']:,.2f}")
     print(f"Ruleset saved:   {output_path}")

@@ -64,10 +64,7 @@ CHUNK_DAYS_BY_MINUTES = {
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Download historical IBKR OHLCV candles to a CSV file.",
-        epilog=(
-            "Example: py -3 .\\ibkr_historical.py AAPL 2y 5m "
-            "--output aapl_5m.csv"
-        ),
+        epilog=r"Example: py -3 .\ibkr_historical.py MPWR 1y 1d --output .\data\mpwr_1d.csv",
     )
     parser.add_argument("ticker", help="Stock ticker, e.g. AAPL")
     parser.add_argument("history", help="Lookback period, e.g. 2y")

@@ -487,18 +487,25 @@ later monthly expiration. Saved optimizer results can also include metrics in
 ### Monte Carlo optimizer (`short_strangle_monte_carlo.py`)
 
 Run the optimizer with a daily OHLC CSV, a count of evaluations, and the
-required starting ruleset. It evaluates the starting ruleset first and then
-samples nearby parameter values. It aligns the early window to start one day
-above the roll cutoff and the long window to start after the early window.
+required starting ruleset. It evaluates the supplied parameters as written.
+The search alternates between local adjustments, changes to related settings
+such as entry and volatility, and broad restarts. Timing changes and restarts
+also try different spacing between DTE windows. Use `--align-dte` to require
+contiguous windows in generated candidates, or `--seed` to try a different
+reproducible search. Explicit risk-roll and risk-reposition thresholds stay
+fixed at the supplied values.
 
 ```powershell
 py -3 .\short_strangle_monte_carlo.py .\data\mpwr_1d.csv 500 --ruleset .\data\short_strangle_rules_mpwr.json --cost-per-trade 175
 ```
 
 The selection score is gross P&L minus estimated fill costs and gross maximum
-daily drawdown. Each ledger row counts as one fill. `--cost-per-trade` defaults
+daily drawdown. Gross P&L is comparable to the HTML result for that ruleset.
+Net P&L subtracts estimated costs. Each ledger row counts as one fill. `--cost-per-trade` defaults
 to 100 in P&L currency units. The script prints the winning P&L, drawdown,
-and fill count and saves a loadable `<csv_stem>_best_rules.json` beside the CSV.
+and fill count. Progress also shows how many distinct trade ledgers the search
+has produced, which can increase when the best score stays flat. The script
+saves a loadable `<csv_stem>_best_rules.json` beside the CSV.
 If that would overwrite the input ruleset, it saves
 `<csv_stem>_refined_rules.json` instead. Results measure fit on the supplied
 sample and use estimated fills.
