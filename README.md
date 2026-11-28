@@ -35,6 +35,13 @@ A collection of tools for downloading IBKR market data, inspecting option positi
 └── README.md
 ```
 
+## IBKR workflow
+
+1. **Manage risk.** Run **`short_strangle_spot_check.py`** with a ruleset to review your current short strangles through IBKR. Run **`ibkr_option_greeks.py`** for a portfolio-wide view of your option positions and Greeks.
+2. **Build a strategy.** Use **`ibkr_historical.py`** to download the ticker and history you want to study. Choose daily candles (`1d`) for the short-strangle tools. Run **`short_strangle_monte_carlo.py`** with that CSV, an evaluation count, and a starting ruleset such as **`data/short_strangle_rules.json`**. The optimizer saves a fitted ruleset JSON beside the CSV.
+3. **Visualize the strategy.** Pass the same CSV and fitted ruleset to **`short_strangle_backtest.py`** for a terminal trade report. For charts and an interactive trades table, open **`short_strangle_backtest.html`** and load both files.
+4. **Plan for expiration.** Run **`opex_spot.py`** to download its own Yahoo Finance data, then open the generated **`opex_study_results.csv`** in **`opex_spot.html`** to see the next monthly implied move. Use **`max_pain_ibkr.py`** with a ticker, a monthly expiry, and `--payout-report top10` or `within-1sd` to review max pain and the payout by strike from IBKR.
+
 ## Getting started
 
 Install the shared dependencies with `python -m pip install -r requirements.txt`.
