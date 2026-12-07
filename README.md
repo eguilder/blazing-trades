@@ -411,7 +411,9 @@ Open [Positions](http://127.0.0.1:8088/) or go directly to
 
 #### Positions
 
-- **Refresh positions** updates the rulesets in use. On the first refresh,
+- Opening or reloading **Positions** in a new page clears cached ruleset
+  snapshots and requests current positions and quotes from IBKR.
+  **Refresh positions** updates the rulesets in use. On the first refresh,
   **IBKR positions** appears as soon as the open positions arrive. Each short
   strangle gets its own block with current and proposed cards, a ruleset
   selector, and the snapshot time.
@@ -436,6 +438,10 @@ Open [Positions](http://127.0.0.1:8088/) or go directly to
   proposed card includes the decision, reasons, legs to keep or replace, stock
   hedge changes, and an estimated option credit or debit when bid/ask mids are
   available for every changed leg.
+- Use the controls in either card’s top-right corner to collapse it to a
+  summary or open it in a large overlay. **Restore** or Esc closes the overlay.
+  The combo’s own control collapses both cards to a summary with the ticker,
+  net premium, expiry, strikes, combo delta, and proposed action.
 - The IV column shows each contract’s IBKR implied volatility, with its source
   in the tooltip. The service uses IBKR option-chain ticks for delta, theta,
   gamma, and vega, and can ask IBKR to fill missing fields from a valid
@@ -454,7 +460,9 @@ Open [Positions](http://127.0.0.1:8088/) or go directly to
   show the approximate one-standard-deviation move for each leg using
   `spot × IV × √(DTE / 365)`. The put defines the lower bound and the call
   defines the upper bound. Exact prices are listed under **IV move (1σ)**.
-  Both dials use the same price scale. The **Estimated spot by
+  The proposed price arc uses the two-standard-deviation bounds when both
+  legs have IV. An arrow indicates a strike beyond the displayed range.
+  The **Estimated spot by
   |Δ|** table shows the modeled spot levels for absolute deltas of
   `0.05`, `0.10`, `0.20`, `0.25`, and `0.40`, using each leg’s volatility and
   time to expiry.
@@ -479,7 +487,8 @@ counts as one fill, with a default cost of 100 currency units per fill. The
 comparison shows gross and net P&L, estimated fill costs, drawdown, and fill
 count alongside the score. The tab uses Panopticon’s dark theme and reuses the
 standalone browser backtester’s simulator. The interactive charts load Plotly
-from a CDN.
+from a CDN. Each chart has a **Maximize** control and can be restored with
+**Restore** or Esc.
 
 ### Short-Strangle Daily-Bar Backtest
 

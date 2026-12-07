@@ -492,12 +492,12 @@ def leg_details(leg, spot, rate, change):
     }
 
 
-def iv_move_bound(leg, spot):
-    """Approximate a one-standard-deviation move to this leg's expiration."""
+def iv_move_bound(leg, spot, standard_deviations=1):
+    """Approximate a price bound to this leg's expiration."""
     iv = leg.implied_volatility
     if spot is None or spot <= 0 or iv is None or iv <= 0 or leg.dte == 0:
         return None
-    move = spot * iv * math.sqrt(leg.dte / 365)
+    move = standard_deviations * spot * iv * math.sqrt(leg.dte / 365)
     return max(0, spot - move) if leg.right == "P" else spot + move
 
 
@@ -531,6 +531,7 @@ def position_details(legs, spot, rate, shares, changes, wings=()):
                          for leg in wings],
         "move": check.implied_move_limits(spot, *prices),
         "ivMove": [iv_move_bound(legs[right], spot) for right in ("P", "C")],
+        "ivMoveTwoSigma": [iv_move_bound(legs[right], spot, 2) for right in ("P", "C")],
     }
 
 
@@ -646,10 +647,15 @@ def match_wings(pairs, long_options):
     return wings
 
 
-def collect_live(ib, args, progress, publish_positions):
-    progress("Reading positions from the IBKR session")
+def collect_live(ib, args, progress, publish_positions, *, refresh_positions=False):
+    if refresh_positions:
+        progress("Requesting current positions from IBKR")
+        broker_positions = ib.reqPositions()
+    else:
+        progress("Reading positions from the IBKR session")
+        broker_positions = ib.positions()
     positions = [
-        position for position in ib.positions()
+        position for position in broker_positions
         if position.position and (not args.account or position.account == args.account)
         and (not args.symbol or position.contract.symbol.upper() == args.symbol.upper())
     ]
@@ -862,14 +868,15 @@ def create_app(args):
             ib.RequestTimeout = 30
             ib.disconnectedEvent += lambda: LOGGER.debug("IBKR session disconnected")
         for attempt in range(2):
-            if ib.isConnected():
+            reusing_session = ib.isConnected()
+            if reusing_session:
                 LOGGER.debug("Reusing IBKR session for client %s", config.client_id)
             else:
                 progress(f"Connecting to IBKR at {config.host}:{config.port} · client {config.client_id}")
                 ib.connect(config.host, config.port, clientId=config.client_id, timeout=8, readonly=True)
                 ib.reqMarketDataType(config.market_data_type)
             try:
-                snapshot = collect_live(ib, config, progress, publish_positions)
+                snapshot = collect_live(ib, config, progress, publish_positions, refresh_positions=reusing_session)
                 if not ib.isConnected():
                     raise ConnectionError("IBKR disconnected during the refresh.")
                 return snapshot
@@ -1113,6 +1120,69 @@ PANOPTICON_THEME = r"""
   }
 """
 
+PANEL_OVERLAY_STYLE = r"""
+  .panel-overlay {
+    width: min(94vw, 1480px); height: 91vh; height: 91dvh;
+    max-width: 94vw; max-height: 91vh; margin: auto; padding: 0;
+    background: var(--bg); color: var(--text); border: 1px solid #52779c;
+    border-radius: 12px; overflow: auto; box-shadow: 0 20px 70px #0009;
+  }
+  .panel-overlay::backdrop { background: rgb(3 8 16 / .78); }
+  .overlay-header {
+    position: sticky; top: 0; z-index: 5; display: flex; justify-content: space-between;
+    align-items: center; gap: 12px; padding: 9px 14px; border-bottom: 1px solid var(--line);
+    background: var(--panel);
+  }
+  .overlay-content { padding: clamp(8px, 2vw, 18px); }
+"""
+
+PANEL_OVERLAY_HTML = """
+<dialog class="panel-overlay" id="panel-overlay" aria-labelledby="overlay-title">
+  <header class="overlay-header">
+    <strong id="overlay-title"></strong>
+    <button type="button" id="restore-panel" autofocus>Restore</button>
+  </header>
+  <div class="overlay-content" id="overlay-content"></div>
+</dialog>
+"""
+
+PANEL_OVERLAY_SCRIPT = r"""
+function createPanelOverlay(onChange) {
+  const dialog = document.getElementById("panel-overlay");
+  const restoreButton = document.getElementById("restore-panel");
+  let entry;
+  function restore(restoreFocus = true) {
+    if (!entry) return;
+    const {anchor, panel, trigger} = entry;
+    entry = undefined;
+    anchor.replaceWith(panel);
+    dialog.close();
+    onChange(panel, false);
+    if (restoreFocus && trigger.isConnected) trigger.focus();
+  }
+  restoreButton.addEventListener("click", () => restore());
+  dialog.addEventListener("cancel", event => {
+    event.preventDefault();
+    restore();
+  });
+  return {
+    open(panel, trigger, title) {
+      restore(false);
+      // Move the existing panel so the canvas, Plotly traces and event handlers stay attached.
+      const anchor = document.createComment("panel location");
+      panel.before(anchor);
+      document.getElementById("overlay-content").append(panel);
+      document.getElementById("overlay-title").textContent = title;
+      entry = {anchor, panel, trigger};
+      dialog.showModal();
+      restoreButton.focus();
+      onChange(panel, true);
+    },
+    restore,
+  };
+}
+"""
+
 
 PAGE = r"""<!doctype html>
 <html lang="en">
@@ -1121,7 +1191,7 @@ PAGE = r"""<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Panopticon</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
-<style>""" + PANOPTICON_THEME + r"""
+<style>""" + PANOPTICON_THEME + PANEL_OVERLAY_STYLE + r"""
   * { box-sizing: border-box; }
   body { margin: 0; min-width: 290px; background: var(--bg); color: var(--text); }
   body > header { border-bottom: 1px solid var(--line); background: #101723; }
@@ -1135,6 +1205,11 @@ PAGE = r"""<!doctype html>
   .workspace-tabs button { background: transparent; color: var(--muted); }
   .workspace-tabs button[aria-selected="true"] { background: #1b2a3c; color: var(--text); border-color: #52779c; }
   #backtest-frame { display: block; width: 100%; min-height: 560px; border: 0; background: var(--bg); }
+  #backtest-workspace.chart-maximized {
+    position: fixed; inset: 0; width: 100%; padding: 0; z-index: 20; background: var(--bg);
+  }
+  .chart-maximized #backtest-frame { height: 100% !important; min-height: 0; }
+  html.backtest-overlay-open { overflow: hidden; }
   .feed { display: inline-flex; gap: 8px; align-items: center; }
   .feed::before { content: ""; width: 8px; height: 8px; background: var(--blue); border-radius: 50%; }
   .feed[data-status="ready"]::before { background: var(--green); }
@@ -1154,9 +1229,21 @@ PAGE = r"""<!doctype html>
   #review { display: grid; gap: 18px; }
   .strangle-block { min-width: 0; border: 1px solid var(--line); background: var(--inset); border-radius: 11px; padding: 12px; }
   .block-heading { justify-content: space-between; flex-wrap: wrap; margin-bottom: 10px; }
+  .position-heading { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 10px 14px; min-width: 0; }
+  .ticker-badge {
+    display: inline-flex; justify-content: center; align-items: center; min-width: 82px;
+    max-width: 100%; padding: 8px 12px; border: 1px solid #375d7f; border-radius: 9px;
+    background: #16283a; color: var(--blue); overflow-wrap: anywhere;
+    font: 800 clamp(19px, 2vw, 24px)/1.2 var(--mono); letter-spacing: .05em;
+  }
   .block-heading h2 { font-size: 19px; }
   .block-heading h2 strong { font-family: var(--mono); }
   .block-heading p { color: var(--muted); font-size: 12px; margin-top: 3px; }
+  .combo-header-actions { display: flex; align-items: end; gap: 8px; max-width: 100%; margin-inline-start: auto; }
+  .combo-summary { display: none; }
+  .strangle-block.combo-collapsed .block-heading { margin-bottom: 0; }
+  .strangle-block.combo-collapsed .combo-summary { display: block; }
+  .strangle-block.combo-collapsed :is(.combo-metadata, .ruleset-controls, .combo-content) { display: none; }
   .picker { display: grid; gap: 5px; max-width: 100%; }
   .picker select { max-width: min(360px, 100%); }
   .ruleset-controls { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; max-width: 100%; }
@@ -1171,6 +1258,15 @@ PAGE = r"""<!doctype html>
   .panels { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 15px; align-items: stretch; }
   .card { min-width: 0; border-top-color: #476480; overflow: hidden; }
   .card.proposed { border-top-color: #458470; }
+  .card.proposed[aria-busy="true"] { opacity: .5; filter: grayscale(1); }
+  .card.is-collapsed { align-self: start; }
+  .card-head { flex-wrap: wrap; }
+  .card-head .card-tags { margin-inline-start: auto; flex-wrap: wrap; gap: 6px; }
+  .panel-actions { display: flex; gap: 5px; }
+  .panel-actions button { padding: 3px 8px; min-width: 32px; min-height: 29px; }
+  .card-summary { padding: 9px 14px; font-size: 13px; color: var(--muted); }
+  .panel-overlay .panel-actions { display: none; }
+  .panel-overlay .dial { width: min(100%, 960px); margin-inline: auto; }
   .card-head { padding: 16px 18px; justify-content: space-between; flex-wrap: wrap; border-bottom: 1px solid var(--line); }
   .badge { display: inline-flex; align-items: center; font: 600 11px var(--mono); border: 1px solid var(--line); border-radius: 6px; color: var(--muted); background: var(--inset); padding: 4px 8px; }
   .badge.action { color: var(--green); border-color: #2d635b; }
@@ -1256,8 +1352,10 @@ PAGE = r"""<!doctype html>
   <iframe id="backtest-frame" title="Short strangle backtest and ruleset ratings"
           sandbox="allow-scripts allow-downloads" referrerpolicy="no-referrer"></iframe>
 </main>
+""" + PANEL_OVERLAY_HTML + r"""
 <script>
 "use strict";
+""" + PANEL_OVERLAY_SCRIPT + r"""
 const $ = id => document.getElementById(id);
 const escape = value => String(value ?? "—").replace(/[&<>"']/g, char =>
   ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"})[char]);
@@ -1275,9 +1373,18 @@ const marketTypes = {1: "Live", 2: "Frozen", 3: "Delayed", 4: "Delayed-frozen"};
 const positionRules = new Map();
 const resultsByRuleset = new Map();
 const refreshQueue = [];
+const collapsedPanels = new Set();
+const collapsedCombos = new Set();
 let snapshot, renderedAt, rosterRuleset, defaultRuleset, revision, pendingSelection, loadingPortfolio = false;
+let initialRefreshPending = true;
 let levels = [], charts = [], rulesetCatalog = [], blocks = [];
 let premiumWatch;
+let maximizedPanel;
+const positionOverlay = createPanelOverlay((panel, isOpen) => {
+  setPanelCollapsed(panel, !isOpen && collapsedPanels.has(panel.dataset.panel));
+  if (!isOpen) maximizedPanel = undefined;
+  redraw();
+});
 
 function groupKey(group) {
   return JSON.stringify([group.account, group.symbol, group.currency,
@@ -1340,6 +1447,8 @@ function tradeCopy(group) {
 }
 
 function renderReview() {
+  const openPanel = maximizedPanel;
+  positionOverlay.restore(false);
   charts = [];
   blocks = (snapshot?.reviews || []).map(group => {
     const key = groupKey(group);
@@ -1353,25 +1462,40 @@ function renderReview() {
     return;
   }
   $("review").innerHTML = blocks.map(renderBlock).join("") +
-    '<p class="model-note">The white needle shows combo Δ. The longer orange needle shows put Δ and the shorter one shows call Δ. Behind the delta dial, the shaded blue needle points to Spot on the price arc. The teal IV markers show an approximate one-standard-deviation move from spot, using the put’s IV and time to expiry for the lower bound and the call’s for the upper bound. The estimated spot table models alternate prices using contract IV when available. Θ, Γ and Vega are per-share option Greeks. * Locally estimated Greek.</p>';
+    '<p class="model-note">The white needle shows combo Δ. The longer orange needle shows put Δ and the shorter one shows call Δ. Behind the delta dial, the shaded blue needle points to Spot on the price arc. The teal IV markers show an approximate one-standard-deviation move from spot. The proposed price arc spans two standard deviations when both legs have IV. The lower and upper bounds use the put’s and call’s respective IV and time to expiry. Θ, Γ and Vega are per-share option Greeks. * Locally estimated Greek.</p>';
   for (const block of $("review").querySelectorAll(".strangle-block")) {
     const {group} = blocks[Number(block.dataset.position)];
     const {current, proposed, spot} = group;
     const positions = [current, proposed].filter(Boolean);
-    const range = dialRange(spot, positions);
+    const currentRange = dialRange(spot, positions);
     const deltaLimit = Math.max(0.5, ...positions.flatMap(position =>
       [position.comboDelta, ...position.legs.map(leg => leg.delta)]).filter(numeric)
       .map(value => Math.ceil(Math.abs(value) * 2) / 2));
     for (const canvas of block.querySelectorAll("canvas")) {
-      charts.push({canvas, position: canvas.dataset.dial === "current" ? current : proposed, spot, range, deltaLimit});
+      const isCurrent = canvas.dataset.dial === "current";
+      const position = isCurrent ? current : proposed;
+      const range = isCurrent ? currentRange : proposedDialRange(spot, position);
+      charts.push({canvas, position, spot, range, deltaLimit});
     }
   }
   redraw();
+  if (openPanel) {
+    const panel = [...$("review").querySelectorAll("[data-panel]")]
+      .find(element => element.dataset.panel === openPanel);
+    if (panel) maximizePosition(panel);
+  }
 }
 
 function renderBlock({group, ruleset, result}, index) {
-  const {symbol, currency, account, current, proposed, historicalVol} = group;
+  const {symbol, currency, account, current, proposed, historicalVol, action} = group;
+  const collapsed = collapsedCombos.has(groupKey(group));
+  const contentId = "combo-content-" + index;
+  const toggleLabel = collapsed ? "Expand combo" : "Collapse combo";
   const minDte = Math.min(...current.legs.map(leg => leg.dte));
+  const [put, call] = current.legs;
+  const summary = escape(expiries(group)) + ' · Put ' + strikePrice(put.strike) + ' / Call ' +
+    strikePrice(call.strike) + ' · Combo Δ ' + signed(current.comboDelta) + ' · ' +
+    escape(action.replaceAll("_", " "));
   const premium = numeric(current.comboPremium)
     ? current.comboPremium.toLocaleString(undefined, /^[A-Z]{3}$/.test(currency)
       ? {style: "currency", currency, minimumFractionDigits: 2, maximumFractionDigits: 2}
@@ -1382,33 +1506,54 @@ function renderBlock({group, ruleset, result}, index) {
       item.name + " · " + item.file) + '</option>').join("");
   const wings = (current.premiumWings || []).map(wing =>
     qty(wing.quantity) + ' ' + rightName(wing.right) + ' ' + strikePrice(wing.strike));
-  const heading = '<header class="block-heading"><div><h2 title="Net extrinsic premium at current quotes">Combo Premium <strong>' +
-    escape(premium) + '</strong></h2><p>' + escape(symbol) + ' · ' + escape(expiries(group)) + ' · ' + minDte +
+  const heading = '<header class="block-heading"><div class="position-heading"><span class="ticker-badge">' +
+    escape(symbol) + '</span><div><h2 title="Net extrinsic premium at current quotes">Combo Premium <strong>' +
+    escape(premium) + '</strong></h2><p class="combo-summary">' + summary +
+    '</p><div class="combo-metadata"><p>' + escape(expiries(group)) + ' · ' + minDte +
     ' DTE · ' + escape(account) + ' · HV ' + percent(historicalVol) + '</p>' +
     (wings.length ? '<p>Long wings included · ' + escape(wings.join(' · ')) + '</p>' : '') +
     (result ? '<p>' + (result.cached ? 'Cached snapshot ' : 'Snapshot ') +
       escape(new Date(result.updatedAt).toLocaleString()) + '</p>' : '') +
-    '</div><div class="ruleset-controls"><label class="picker"><span class="label">Ruleset</span>' +
+    '</div></div></div><div class="combo-header-actions"><div class="ruleset-controls"><label class="picker"><span class="label">Ruleset</span>' +
     '<select data-ruleset>' + options + '</select></label><button type="button" data-reload ' +
-    'title="Clear cached rulesets and reload this ruleset">Reload</button></div></header>';
-  return '<section class="strangle-block" data-position="' + index + '">' + heading + '<div class="panels">' +
-    card("Current position", group, current, false) + card("Proposed trade", group, proposed, true) +
+    'title="Clear cached rulesets and reload this ruleset">Reload</button></div><button type="button" data-combo-collapse ' +
+    'aria-controls="' + contentId + '" aria-expanded="' + !collapsed + '" aria-label="' + toggleLabel +
+    '" title="' + toggleLabel + '">' + (collapsed ? '+' : '−') + '</button></div></header>';
+  return '<section class="strangle-block' + (collapsed ? ' combo-collapsed' : '') + '" data-position="' + index +
+    '">' + heading + '<div class="combo-content" id="' + contentId + '"><div class="panels">' +
+    card("Current position", group, current, false, index) + card("Proposed trade", group, proposed, true, index) +
     '</div>' + (current.shares && snapshot.reviews.filter(other => other.account === account &&
       other.symbol === symbol && other.currency === currency).length > 1 ?
       '<p class="model-note">This stock position is shared with other reviews for the same underlying and account. Share-equivalent deltas across these reviews overlap.</p>' : "") +
-    '</section>';
+    '</div></section>';
 }
 
-function card(title, group, position, proposed) {
-  const {spot, currency, action} = group;
+function card(title, group, position, proposed, index) {
+  const {symbol, spot, currency, action} = group;
+  const view = proposed ? "proposed" : "current";
+  const panelKey = groupKey(group) + ":" + view;
+  const contentId = "position-" + index + "-" + view;
+  const collapsed = collapsedPanels.has(panelKey);
+  const collapseLabel = collapsed ? "Expand" : "Minimize";
+  const summary = position ? "Put " + strikePrice(position.legs[0].strike) + " / Call " +
+    strikePrice(position.legs[1].strike) + " · Combo Δ " + signed(position.comboDelta) + " · Spot " + num(spot) +
+    (!proposed && numeric(position.comboPremium) ? " · Premium " + num(position.comboPremium) + " " + currency : "") :
+    action.replaceAll("_", " ") + " · " + (group.reasons[0] || "No proposed adjustment.");
   const copy = proposed ? tradeCopy(group) : "";
   const badge = proposed
     ? '<span class="badge ' + (action === "HOLD" ? "" : "alert") + '">' + escape(action.replaceAll("_", " ")) + '</span>'
     : '<span class="badge">AT SNAPSHOT</span>';
-  const start = '<section class="card' + (proposed ? ' proposed' : '') + '"><div class="card-head">' +
-    '<h2>' + title + '</h2><div class="card-tags">' + badge + '</div></div>';
-  if (!position) return start + '<div class="empty">' + copy + '</div></section>';
-  const view = proposed ? "proposed" : "current";
+  const start = '<section class="card' + (proposed ? ' proposed' : '') + (collapsed ? ' is-collapsed' : '') +
+    '" data-panel="' + escape(panelKey) + '" data-panel-title="' + escape(symbol + " · " + title) + '">' +
+    '<div class="card-head"><h2>' + title + '</h2><div class="card-tags">' + badge +
+    '<div class="panel-actions"><button type="button" data-collapse aria-controls="' + contentId +
+    '" aria-expanded="' + !collapsed + '" title="' + collapseLabel + '" aria-label="' + collapseLabel +
+    '">' + (collapsed ? '+' : '−') + '</button><button type="button" data-maximize aria-label="Maximize" ' +
+    'title="Maximize">⤢</button></div></div></div>' +
+    '<p class="card-summary"' + (collapsed ? '' : ' hidden') + '><strong>' + escape(symbol) +
+    '</strong> · ' + escape(summary) + '</p>' +
+    '<div class="position-panel-content" id="' + contentId + '"' + (collapsed ? ' hidden' : '') + '>';
+  if (!position) return start + '<div class="empty">' + copy + '</div></div></section>';
   const [put, call] = position.legs;
   const [ivLow, ivHigh] = position.ivMove || [];
   const dial = '<div class="dial"><canvas data-dial="' + view + '" role="img" aria-label="Combo delta ' +
@@ -1448,7 +1593,24 @@ function card(title, group, position, proposed) {
     '</b></span><span>Premium move <b>' + (position.move ? position.move.map(value => num(value)).join(' – ') : '—') +
     '</b></span>' + (position.shares || group.current.shares ? '<span>Stock <b>' + qty(position.shares) + ' shares</b></span>' : '') + '</div>';
   return start + dial + strikes + '<div class="card-body"><div class="details">' + legs + '</div>' +
-    metrics + landmarks + copy + '</div></section>';
+    metrics + landmarks + copy + '</div></div></section>';
+}
+
+function setPanelCollapsed(panel, collapsed) {
+  const button = panel.querySelector("[data-collapse]");
+  const label = collapsed ? "Expand" : "Minimize";
+  panel.classList.toggle("is-collapsed", collapsed);
+  panel.querySelector(".position-panel-content").hidden = collapsed;
+  panel.querySelector(".card-summary").hidden = !collapsed;
+  button.textContent = collapsed ? "+" : "−";
+  button.title = label;
+  button.setAttribute("aria-label", label);
+  button.setAttribute("aria-expanded", String(!collapsed));
+}
+
+function maximizePosition(panel) {
+  positionOverlay.open(panel, panel.querySelector("[data-maximize]"), panel.dataset.panelTitle);
+  maximizedPanel = panel.dataset.panel;
 }
 
 function dialRange(spot, positions) {
@@ -1459,6 +1621,11 @@ function dialRange(spot, positions) {
   const low = Math.min(...prices), high = Math.max(...prices);
   const pad = Math.max((high - low) * 0.15, high * 0.01);
   return [Math.max(0, low - pad), high + pad];
+}
+
+function proposedDialRange(spot, position) {
+  const [low, high] = position.ivMoveTwoSigma || [];
+  return numeric(low) && numeric(high) && low < high ? [low, high] : dialRange(spot, [position]);
 }
 
 function redraw() {
@@ -1589,7 +1756,9 @@ function drawDial({canvas, position, spot, range, deltaLimit}) {
     const color = leg.right === "P" ? "#8cc5ff" : "#cbb1ff";
     const tickRadius = radius + arcWidth / 2 + 5;
     line(a, radius - arcWidth / 2 - 7, tickRadius, color, 2);
-    labelOuterTick(a, tickRadius, strikePrice(leg.strike), color);
+    const strike = strikePrice(leg.strike);
+    const label = leg.strike < low ? "← " + strike : leg.strike > high ? strike + " →" : strike;
+    labelOuterTick(a, tickRadius, label, color);
   }
   if (numeric(spot) && spot > 0) {
     const a = angle(spot);
@@ -1617,6 +1786,12 @@ function drawDial({canvas, position, spot, range, deltaLimit}) {
 function setPortfolioBusy(busy) {
   $("refresh").disabled = busy;
   for (const control of $("review").querySelectorAll("[data-ruleset], [data-reload]")) control.disabled = busy;
+  for (const block of $("review").querySelectorAll(".strangle-block")) {
+    const isPending = busy && blocks[Number(block.dataset.position)].key === pendingSelection?.key;
+    block.querySelector(".card.proposed")?.setAttribute("aria-busy", String(isPending));
+  }
+  $("overlay-content").querySelector(".card.proposed")?.setAttribute("aria-busy",
+    String(Boolean(busy && pendingSelection && maximizedPanel === pendingSelection.key + ":proposed")));
 }
 
 async function load(action, ruleset, waitForUpdate = false) {
@@ -1638,6 +1813,13 @@ async function load(action, ruleset, waitForUpdate = false) {
     feed.textContent = state.demo ? "Demo data" : "IBKR · " + marketTypes[state.marketDataType];
     feed.dataset.status = state.status;
     showPortfolioStatus(state);
+    if (initialRefreshPending && state.status !== "loading") {
+      next = () => {
+        initialRefreshPending = false;
+        load("reload", rulesetCatalog.some(item => item.key === state.ruleset) ? state.ruleset : defaultRuleset);
+      };
+      return;
+    }
     if (state.status === "ready" && state.snapshot) {
       const key = state.snapshotRulesetKey;
       levels = state.deltaLevels;
@@ -1741,6 +1923,36 @@ $("review").addEventListener("change", event => {
   load("select", event.target.value);
 });
 $("review").addEventListener("click", event => {
+  const comboControl = event.target.closest("[data-combo-collapse]");
+  if (comboControl) {
+    const block = comboControl.closest(".strangle-block");
+    const {key} = blocks[Number(block.dataset.position)];
+    const collapsed = block.classList.toggle("combo-collapsed");
+    if (collapsed) collapsedCombos.add(key);
+    else collapsedCombos.delete(key);
+    const label = collapsed ? "Expand combo" : "Collapse combo";
+    comboControl.textContent = collapsed ? "+" : "−";
+    comboControl.title = label;
+    comboControl.setAttribute("aria-label", label);
+    comboControl.setAttribute("aria-expanded", String(!collapsed));
+    if (!collapsed) redraw();
+    return;
+  }
+  const panelControl = event.target.closest("[data-collapse], [data-maximize]");
+  if (panelControl) {
+    const panel = panelControl.closest("[data-panel]");
+    if (panelControl.hasAttribute("data-maximize")) {
+      maximizePosition(panel);
+    } else {
+      const key = panel.dataset.panel;
+      const collapse = !collapsedPanels.has(key);
+      if (collapse) collapsedPanels.add(key);
+      else collapsedPanels.delete(key);
+      setPanelCollapsed(panel, collapse);
+      redraw();
+    }
+    return;
+  }
   if (!event.target.matches("[data-reload]")) return;
   const block = blocks[Number(event.target.closest(".strangle-block").dataset.position)];
   load("reload", block.ruleset);
@@ -1749,6 +1961,12 @@ window.addEventListener("resize", redraw);
 
 const workspaceViews = ["positions", "backtest"];
 let portfolioStarted = false;
+function setBacktestOverlay(open) {
+  $("backtest-workspace").classList.toggle("chart-maximized", open);
+  document.documentElement.classList.toggle("backtest-overlay-open", open);
+  document.querySelector("body > header").inert = open;
+}
+
 function showWorkspace(view) {
   $("position-connection").hidden = view === "backtest";
   for (const candidate of workspaceViews) {
@@ -1762,6 +1980,10 @@ function showWorkspace(view) {
   }
   if (view === "backtest") premiumWatch?.abort();
   if (view === "positions") {
+    if ($("backtest-workspace").classList.contains("chart-maximized")) {
+      $("backtest-frame").contentWindow.postMessage({type: "backtest-restore"}, "*");
+      setBacktestOverlay(false);
+    }
     if (!portfolioStarted || $("refresh").disabled || $("notice").classList.contains("warning")) {
       portfolioStarted = true;
       load();
@@ -1793,6 +2015,10 @@ window.addEventListener("message", async event => {
   const frame = $("backtest-frame");
   if (event.source !== frame.contentWindow || event.origin !== "null") return;
   const message = event.data;
+  if (message?.type === "backtest-overlay" && typeof message.open === "boolean") {
+    setBacktestOverlay(message.open && !$("backtest-workspace").hidden);
+    return;
+  }
   if (message?.type === "backtest-height" && Number.isFinite(message.height) && message.height > 0) {
     frame.style.height = (Math.ceil(message.height) + 4) + "px";
     return;
@@ -1815,7 +2041,7 @@ window.addEventListener("message", async event => {
 
 
 BACKTEST_INTEGRATION = r"""
-<style>""" + PANOPTICON_THEME + r"""
+<style>""" + PANOPTICON_THEME + PANEL_OVERLAY_STYLE + r"""
   :root, body { color: var(--text); background: var(--bg); }
   body { max-width: none; padding: 4px 2px 16px; }
   h1 { font-size: clamp(24px, 3vw, 36px); letter-spacing: -.035em; line-height: 1.12; }
@@ -1844,6 +2070,16 @@ BACKTEST_INTEGRATION = r"""
     color: var(--text); background: #1b2a3c; border-color: #52779c;
   }
   #trades-chart, #price-chart { height: clamp(440px, 65vh, 560px); }
+  #price-chart { margin-top: 0; }
+  .backtest-chart + .backtest-chart { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line); }
+  .chart-toolbar { display: flex; gap: 8px; align-items: center; justify-content: flex-end; flex-wrap: wrap; }
+  .chart-toolbar .chart-tools { margin: 0 auto 0 0; }
+  .panel-overlay[open] { display: flex; flex-direction: column; }
+  html.chart-dialog-open { overflow: hidden; }
+  .panel-overlay .overlay-content { min-height: 0; flex: 1; display: flex; }
+  .panel-overlay .backtest-chart { width: 100%; min-width: 0; display: flex; flex-direction: column; }
+  .panel-overlay .backtest-chart [data-maximize-chart] { display: none; }
+  .panel-overlay #trades-chart, .panel-overlay #price-chart { height: 100%; min-height: 0; flex: 1; }
   .chart-tools { flex-wrap: wrap; }
   .rule-group { color: var(--text); background: var(--inset); border-color: var(--line); }
   .rule-field small, .rule-info { color: var(--muted); }
@@ -1907,7 +2143,8 @@ BACKTEST_INTEGRATION = r"""
     </div>
   </section>
 </template>
-<script>
+""" + PANEL_OVERLAY_HTML + r"""
+<script>""" + PANEL_OVERLAY_SCRIPT + r"""
 (() => {
   const controls = document.querySelector(".controls");
   controls.before($("service-controls").content.cloneNode(true));
@@ -1921,6 +2158,37 @@ BACKTEST_INTEGRATION = r"""
   const historySelect = $("service-history"), rulesSelect = $("service-rules"), tickerInput = $("service-ticker");
   let historyKey = "", rulesKey = "";
   const dashboardOrigin = new URL(location.href).origin;
+  const chartOverlay = createPanelOverlay((panel, open) => {
+    document.documentElement.classList.toggle("chart-dialog-open", open);
+    if (window.parent !== window) {
+      window.parent.postMessage({type: "backtest-overlay", open}, dashboardOrigin);
+    }
+    const graph = panel.querySelector(".js-plotly-plot");
+    if (graph && typeof Plotly !== "undefined") {
+      requestAnimationFrame(() => requestAnimationFrame(() => {
+        if (graph.clientWidth && graph.clientHeight) Plotly.Plots.resize(graph);
+      }));
+    }
+  });
+  for (const [id, title] of [["trades-chart", "Estimated total P&L and trades"],
+                            ["price-chart", "Underlying OHLC and open short strikes"]]) {
+    const graph = $(id);
+    const panel = document.createElement("section");
+    panel.className = "backtest-chart";
+    panel.setAttribute("aria-label", title);
+    const toolbar = document.createElement("div");
+    toolbar.className = "chart-toolbar";
+    const maximize = document.createElement("button");
+    maximize.type = "button";
+    maximize.dataset.maximizeChart = "";
+    maximize.textContent = "Maximize";
+    maximize.setAttribute("aria-label", "Maximize " + title);
+    maximize.addEventListener("click", () => chartOverlay.open(panel, maximize, title));
+    graph.before(panel);
+    if (id === "price-chart") toolbar.append($("price-timeframe-controls"));
+    toolbar.append(maximize);
+    panel.append(toolbar, graph);
+  }
   let catalog = {histories: [], rulesets: []}, loading = false;
   const requests = new Map();
   let requestID = 0;
@@ -1933,8 +2201,12 @@ BACKTEST_INTEGRATION = r"""
     });
   }
   window.addEventListener("message", event => {
-    if (event.source !== window.parent || event.origin !== dashboardOrigin ||
-        event.data?.type !== "backtest-data-result") return;
+    if (event.source !== window.parent || event.origin !== dashboardOrigin) return;
+    if (event.data?.type === "backtest-restore") {
+      chartOverlay.restore(false);
+      return;
+    }
+    if (event.data?.type !== "backtest-data-result") return;
     const {id, value, error} = event.data;
     const pending = requests.get(id);
     if (!pending) return;
