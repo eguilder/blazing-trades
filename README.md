@@ -17,7 +17,7 @@ A collection of tools for downloading IBKR market data, inspecting option positi
 ├── opex_spot.html                       # Explore expiration ranges and implied moves
 ├── opex_study_results.csv               # Example input for the OPEX dashboard
 ├── short_strangle_spot_check.py         # Review current short strangles through IBKR
-├── short_strangle_service.py            # Review IBKR positions and compare backtest rulesets in a browser
+├── short_strangle_service.py            # Run Panopticon for IBKR positions and ruleset backtests
 ├── short_strangle_rules.py              # Load shared rules and classify positions
 ├── short_strangle_backtest.py           # Run the daily OHLC backtest in the terminal
 ├── short_strangle_backtest.html         # Edit rules and explore a backtest in the browser
@@ -35,7 +35,7 @@ A collection of tools for downloading IBKR market data, inspecting option positi
 
 ## IBKR workflow
 
-1. **Manage risk.** Open the [short-strangle dashboard](#short-strangle-dashboard) to review current IBKR positions and proposed adjustments in a browser, or run **`short_strangle_spot_check.py`** with a ruleset for a terminal report. Run **`ibkr_option_greeks.py`** for a portfolio-wide view of your option positions and Greeks.
+1. **Manage risk.** Open [Panopticon](#panopticon-dashboard) to review current IBKR positions and proposed adjustments in a browser, or run **`short_strangle_spot_check.py`** with a ruleset for a terminal report. Run **`ibkr_option_greeks.py`** for a portfolio-wide view of your option positions and Greeks.
 2. **Build a strategy.** Use **`ibkr_historical.py`** to download the ticker and history you want to study. Choose daily candles (`1d`) for the short-strangle tools. Run **`short_strangle_monte_carlo.py`** with that CSV, an evaluation count, and a starting ruleset such as **`data/short_strangle_rules.json`**. The optimizer saves a fitted ruleset JSON beside the CSV.
 3. **Visualize the strategy.** Use the dashboard’s **Backtest** tab to compare rulesets on the same ticker history. For a standalone run, pass the CSV and ruleset to **`short_strangle_backtest.py`** for a terminal report, or load both files in **`short_strangle_backtest.html`** for charts and an interactive trades table.
 4. **Plan for expiration.** Run **`opex_spot.py`** to download its own Yahoo Finance data, then open the generated **`opex_study_results.csv`** in **`opex_spot.html`** to see the next monthly implied move. Use **`max_pain_ibkr.py`** with a ticker, a monthly expiry, and `--payout-report top10` or `within-1sd` to review max pain and the payout by strike from IBKR.
@@ -383,16 +383,17 @@ Default decision thresholds:
 The script is stateless and does not write files, send notifications, schedule
 jobs, or submit orders.
 
-### Short-Strangle Dashboard
+### Panopticon Dashboard
 
-[`short_strangle_service.py`](short_strangle_service.py) serves a local,
-read-only dashboard with **Positions** and **Backtest** tabs. Start TWS or IB
+[`short_strangle_service.py`](short_strangle_service.py) serves Panopticon, a
+local, read-only dashboard with **Positions** and **Backtest** tabs. Start TWS or IB
 Gateway with API access enabled for the Positions tab. Demo mode uses sample
 positions. The Backtest tab works from CSV files independently of TWS or Gateway.
 
 ```powershell
 py -3 .\short_strangle_service.py
 py -3 .\short_strangle_service.py --demo
+py -3 .\short_strangle_service.py --debug
 ```
 
 Open [Positions](http://127.0.0.1:8088/) or go directly to
@@ -406,35 +407,65 @@ Open [Positions](http://127.0.0.1:8088/) or go directly to
 | `--market-data-type` | `4` (delayed-frozen) | Use `1` for live, `2` for frozen, or `3` for delayed quotes. |
 | `--ruleset` | `data/short_strangle_rules.json` | Initial Positions ruleset |
 | `--account`, `--symbol` | All accounts and symbols | Limit the Positions view |
+| `--debug` | Off | Log connection, position retrieval, option quote batches, decisions, and total refresh time |
 
 #### Positions
 
-- **Refresh positions** retrieves an IBKR portfolio snapshot. **IBKR positions**
-  lists the open positions, including any unpaired short option legs. Use the
-  **Position** selector to switch between reviewed strangles.
-- The **Ruleset** selector lists valid strategy JSON files under `data/`,
-  including subfolders. Changing it refreshes the snapshot and recalculates the
-  proposed trade using the same decision and strike-selection logic as
-  `short_strangle_spot_check.py`. The snapshot shows which ruleset produced it.
+- **Refresh positions** updates the rulesets in use. On the first refresh,
+  **IBKR positions** appears as soon as the open positions arrive. Each short
+  strangle gets its own block with current and proposed cards, a ruleset
+  selector, and the snapshot time.
+- The service opens a read-only IBKR session on the first Positions refresh and
+  reuses it for later refreshes and ruleset changes. It reconnects on refresh if
+  TWS or Gateway has dropped the session. The client ID stays reserved while
+  the session is open.
+- Each **Ruleset** selector lists valid strategy JSON files under `data/`,
+  including subfolders. It changes the proposed trade for that block using
+  the same decision and strike-selection logic as `short_strangle_spot_check.py`.
+  Ruleset snapshots are reused for 15 minutes. **Reload** clears all cached
+  rulesets and fetches that block’s ruleset again.
+- **Combo Premium** shows net extrinsic premium in the contract currency.
+  It uses the same per-leg calculation as `ibkr_option_greeks.py` and subtracts
+  the extrinsic premium of matching long wings from the short pair’s total.
+  The service matches the closest eligible outer strikes with the same
+  expiry and allocates each long contract once. The heading lists the included
+  wings. The total requires quotes for every included leg and the underlying.
+  Proposed trades and dials continue to follow the short-strangle rules.
 - The current and proposed cards show strikes, expiries, quantities, premiums,
   available Greeks, share-equivalent net delta, and implied-move limits. The
   proposed card includes the decision, reasons, legs to keep or replace, stock
   hedge changes, and an estimated option credit or debit when bid/ask mids are
   available for every changed leg.
-- The dials share a price scale. The needle marks spot, the red wings extend
-  beyond the strikes, and the range between the strikes shades from orange at
-  the edges to green in the center. Put and call markers and the **Estimated
-  spot by |Δ|** table show the modeled spot levels for absolute deltas of
+- The IV column shows each contract’s IBKR implied volatility, with its source
+  in the tooltip. The service uses IBKR option-chain ticks for delta, theta,
+  gamma, and vega, and can ask IBKR to fill missing fields from a valid
+  bid/ask midpoint. Asterisks identify locally estimated delta or theta.
+  Historical volatility is shown separately as **HV**.
+- Missing option premiums appear as orange warnings in the status panel. The
+  service retries those quotes in the background and updates the premiums,
+  implied moves, and trade cash-flow estimates when quotes arrive.
+- The white needle shows signed combo delta. The longer orange needle shows
+  the short put delta, and the shorter one shows the short call delta. Both
+  dials share an inner signed delta scale with major ticks every `0.10` and
+  minor ticks every `0.05`. Narrow dials may show fewer numeric labels.
+  The shaded blue needle behind the delta dial points to spot on the outer arc.
+  The red wings extend beyond the strikes, and the range between the strikes
+  shades from orange at the edges to green in the center. Teal **IV** markers
+  show the approximate one-standard-deviation move for each leg using
+  `spot × IV × √(DTE / 365)`. The put defines the lower bound and the call
+  defines the upper bound. Exact prices are listed under **IV move (1σ)**.
+  Both dials use the same price scale. The **Estimated spot by
+  |Δ|** table shows the modeled spot levels for absolute deltas of
   `0.05`, `0.10`, `0.20`, `0.25`, and `0.40`, using each leg’s volatility and
   time to expiry.
 
 #### Backtest
 
-1. Select the ticker’s daily OHLC CSV under **Daily history from data**, or
-   choose a local CSV with **Ticker data CSV**. For example, export daily history
+1. Use **Ticker data CSV** to select a daily OHLC file from `data/` or choose
+   a local CSV. For example, export daily history
    with `py -3 .\ibkr_historical.py MPWR 1y 1d --output .\data\mpwr_1d.csv`.
-2. Select a **Ruleset from data** or load a JSON file with **Load shared ruleset
-   JSON**. Set the strike increment, risk-free rate, and cost per fill. Use
+2. Use **Ruleset JSON** to select a saved ruleset from `data/` or choose a local
+   JSON file. Set the strike increment, risk-free rate, and cost per fill. Use
    **Edit strategy rules** to adjust parameters and download a customized JSON.
 3. Choose **Run backtest** for the selected ruleset’s rating, P&L and underlying
    price charts, trade ledger, and most active days. Choose **Rate all data
@@ -446,8 +477,9 @@ The rating uses the optimizer’s formula of gross P&L minus fill costs and
 maximum daily-close drawdown. Every trade ledger row
 counts as one fill, with a default cost of 100 currency units per fill. The
 comparison shows gross and net P&L, estimated fill costs, drawdown, and fill
-count alongside the score. The tab reuses the standalone browser backtester’s
-simulator and charts, which load Plotly from a CDN.
+count alongside the score. The tab uses Panopticon’s dark theme and reuses the
+standalone browser backtester’s simulator. The interactive charts load Plotly
+from a CDN.
 
 ### Short-Strangle Daily-Bar Backtest
 

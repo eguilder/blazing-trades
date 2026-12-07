@@ -7,8 +7,9 @@ import logging
 import math
 import os
 import threading
+import time
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from statistics import NormalDist
@@ -18,12 +19,17 @@ from typing import Iterable
 from flask import Flask, Response, abort, jsonify, request
 
 import short_strangle_spot_check as check
+from ibkr_option_greeks import extrinsic_premium, option_premium, safe_int
 
 
 ROOT = Path(__file__).resolve().parent
 DATA_DIR = ROOT / "data"
 DELTA_LEVELS = (0.05, 0.10, 0.20, 0.25, 0.40)
 NORMAL = NormalDist()
+LOGGER = logging.getLogger(__name__)
+PORTFOLIO_WAIT = 20
+RULESET_CACHE_TTL = 15 * 60
+OPTION_MODEL_GRACE = 2.0
 
 
 def add_spot_check_arguments(parser: argparse.ArgumentParser, default_ruleset: Path) -> None:
@@ -116,11 +122,120 @@ class DashboardLeg(check.Leg):
     gamma: float | None = None
     vega: float | None = None
     delta_estimated: bool = False
+    theta_estimated: bool = False
+    iv_source: str | None = None
+    fallback_volatility: float | None = None
 
 
 def greek_value(greeks: object | None, name: str) -> float | None:
     value = getattr(greeks, name, None)
-    return float(value) if check.valid_number(value) else None
+    if not check.valid_number(value) or abs(float(value)) >= 1e100:
+        return None
+    value = float(value)
+    if name in {"impliedVol", "undPrice"} and value <= 0:
+        return None
+    if name == "delta" and abs(value) > 1:
+        return None
+    if name == "theta" and value == -2:
+        return None
+    if name in {"gamma", "vega", "optPrice"} and value < 0:
+        return None
+    return value
+
+
+@dataclass
+class DashboardChainQuote(check.ChainQuote):
+    computation: object | None = None
+    theta_estimated: bool = False
+
+
+def option_computation(ticker, calculated=None):
+    """Read individual fields because IBKR computation ticks may be partial."""
+    feeds = [(getattr(ticker, name, None), source) for name, source in (
+        ("modelGreeks", "IBKR model"), ("lastGreeks", "IBKR last"),
+        ("bidGreeks", "IBKR bid"), ("askGreeks", "IBKR ask"),
+    )]
+    feeds.append((calculated, "IBKR calculation from bid/ask midpoint"))
+    values = {}
+    for name in ("delta", "theta", "gamma", "vega", "impliedVol", "undPrice", "optPrice"):
+        for computation, source in feeds:
+            value = greek_value(computation, name)
+            if value is not None:
+                values[name] = value
+                if name == "impliedVol":
+                    values["iv_source"] = source
+                break
+    return SimpleNamespace(**values)
+
+
+def option_market_contract(contract, exchange):
+    requested = check.market_contract(contract, exchange)
+    if requested.conId and requested.currency == "USD" and exchange == "SMART":
+        requested.exchange = "SMART"
+    return requested
+
+
+def complete_computation(ib, contract, greeks, midpoint, spot, exchange):
+    if all(greek_value(greeks, field) is not None for field in ("impliedVol", "delta", "theta", "gamma", "vega")):
+        return greeks
+    if midpoint is None or midpoint <= 0 or spot is None or spot <= 0:
+        return greeks
+    intrinsic = max(0, spot - contract.strike if contract.right.upper() == "C" else contract.strike - spot)
+    if midpoint <= intrinsic:
+        return greeks
+    try:
+        calculated = ib.calculateImpliedVolatility(option_market_contract(contract, exchange), midpoint, spot)
+    except Exception:
+        if not ib.isConnected():
+            raise
+        LOGGER.debug("IBKR midpoint calculation failed for %s", contract.localSymbol, exc_info=True)
+        return greeks
+    enriched = option_computation(SimpleNamespace(), calculated)
+    return SimpleNamespace(**(vars(enriched) | vars(greeks)))
+
+
+def apply_option_greeks(option, greeks, spot, historical_vol, rate):
+    option.implied_volatility = greek_value(greeks, "impliedVol")
+    volatility = option.implied_volatility or historical_vol
+    option.delta = greek_value(greeks, "delta")
+    option.theta = greek_value(greeks, "theta")
+    option.delta_estimated = option.delta is None
+    option.theta_estimated = option.theta is None
+    if option.delta_estimated:
+        option.delta = check.estimated_delta(option.contract, spot, volatility, rate)
+    if option.theta_estimated:
+        option.theta = check.estimated_theta(option.contract, spot, volatility, rate)
+    option.delta_estimated &= option.delta is not None
+    option.theta_estimated &= option.theta is not None
+
+
+def quote_replacement_batch(ib, batch, args, spot, historical_vol):
+    subscriptions = []
+    try:
+        for contract in batch:
+            contract = option_market_contract(contract, args.exchange)
+            subscriptions.append((contract, ib.reqMktData(contract, "100,101,104,106", False, False)))
+        deadline = time.monotonic() + args.wait
+        prefer_model_until = time.monotonic() + min(args.wait, OPTION_MODEL_GRACE)
+        while time.monotonic() < deadline:
+            if all(hasattr(greeks, "delta") and hasattr(greeks, "impliedVol")
+                   for greeks in (option_computation(ticker) for _, ticker in subscriptions)) and (
+                        time.monotonic() >= prefer_model_until or all(
+                            greek_value(getattr(ticker, "modelGreeks", None), "impliedVol") is not None
+                            for _, ticker in subscriptions)):
+                break
+            ib.sleep(.25)
+        quotes = []
+        for contract, ticker in subscriptions:
+            greeks = option_computation(ticker)
+            quote = DashboardChainQuote(contract, None, None, None, check.bid_ask_mid(ticker),
+                                        option_premium(ticker, greeks), computation=greeks)
+            apply_option_greeks(quote, greeks, spot, historical_vol, args.risk_free_rate)
+            quotes.append(quote)
+        return quotes
+    finally:
+        for contract, _ in subscriptions:
+            ib.cancelMktData(contract)
 
 
 @dataclass
@@ -133,68 +248,118 @@ class GroupReview:
     hedge_shares: int
     replacements: dict[str, check.ChainQuote | None]
     replacement_issues: dict[str, str]
-    replacement_greeks: dict[str, object]
+    wings: list[DashboardLeg] = field(default_factory=list)
 
     @property
     def action_label(self) -> str:
         return f"CLOSE_HEDGE + {self.action}" if self.stock_shares else self.action
 
 
+def request_position_quote(ib, leg, args, cache, progress):
+    con_id = getattr(leg.contract, "conId", 0)
+    key = ("position quote", con_id)
+    if con_id and key in cache:
+        return cache[key]
+    progress(f"Requesting {leg.symbol} {leg.expiry} {leg.right} {leg.strike:g} quote")
+    contract = option_market_contract(leg.contract, args.exchange)
+    if not con_id:
+        qualified = ib.qualifyContracts(contract)
+        if qualified:
+            contract = qualified[0]
+    ticker = ib.reqMktData(contract, "100,101,104,106" if leg.quantity < 0 else "", False, False)
+    try:
+        deadline = time.monotonic() + args.wait
+        prefer_model_until = time.monotonic() + min(args.wait, OPTION_MODEL_GRACE)
+        while True:
+            greeks = option_computation(ticker)
+            quoted = option_premium(ticker)
+            ready = all(hasattr(greeks, name) for name in ("impliedVol", "delta", "theta", "gamma", "vega"))
+            model_ready = greek_value(getattr(ticker, "modelGreeks", None), "impliedVol") is not None
+            if (quoted is not None and (leg.quantity > 0 or
+                    ready and (model_ready or time.monotonic() >= prefer_model_until))) or time.monotonic() >= deadline:
+                break
+            ib.sleep(0.25)
+        result = (greeks, option_premium(ticker, greeks), check.bid_ask_mid(ticker))
+        if con_id:
+            cache[key] = result
+        return result
+    finally:
+        ib.cancelMktData(contract)
+
+
 def review_group(
     ib: check.IB, symbol: str, legs: dict[str, DashboardLeg], args: argparse.Namespace,
-    stock_positions: Iterable[object] = (),
+    stock_positions: Iterable[object] = (), *, progress=None, cache=None,
 ) -> GroupReview:
-    spot, historical_vol = check.request_underlying(ib, symbol, args)
+    if progress is None:
+        progress = LOGGER.debug
+    if cache is None:
+        cache = {}
+    underlying_key = ("underlying", symbol, args.currency)
+    if underlying_key not in cache:
+        progress(f"Requesting {symbol} underlying price and historical volatility")
+        cache[underlying_key] = check.request_underlying(ib, symbol, args)
+    spot, historical_vol = cache[underlying_key]
     for leg in legs.values():
-        greeks, premium, mid_price = check.request_model(ib, leg.contract, args.wait, args.exchange)
-        leg.delta = greek_value(greeks, "delta")
-        leg.delta_estimated = False
-        if leg.delta is None:
-            leg.delta = check.estimated_delta(leg.contract, spot, historical_vol, args.risk_free_rate)
-            leg.delta_estimated = leg.delta is not None
-        leg.theta = float(greeks.theta) if greeks is not None and check.valid_number(getattr(greeks, "theta", None)) else check.estimated_theta(
-            leg.contract, spot, historical_vol, args.risk_free_rate
-        )
-        leg.implied_volatility = (
-            float(greeks.impliedVolatility)
-            if greeks is not None and check.valid_number(getattr(greeks, "impliedVolatility", None))
-            else historical_vol
-        )
-        leg.underlying_price = float(greeks.undPrice) if greeks is not None and check.valid_number(getattr(greeks, "undPrice", None)) else spot
+        greeks, premium, mid_price = request_position_quote(ib, leg, args, cache, progress)
+        leg.underlying_price = greek_value(greeks, "undPrice") or spot
+        greeks = complete_computation(ib, leg.contract, greeks, mid_price, leg.underlying_price, args.exchange)
+        apply_option_greeks(leg, greeks, spot or leg.underlying_price, historical_vol, args.risk_free_rate)
+        leg.iv_source = getattr(greeks, "iv_source", None)
+        leg.fallback_volatility = historical_vol
         leg.premium = premium
         leg.mid_price = mid_price
         leg.gamma = greek_value(greeks, "gamma")
         leg.vega = greek_value(greeks, "vega")
 
-    contracts_by_expiry = {}
-
     def replacement_quotes(right, expiry, current_spot):
-        if expiry not in contracts_by_expiry:
-            contracts_by_expiry[expiry] = check.actual_contracts(
+        chain_key = ("contracts", symbol, args.currency, expiry)
+        if chain_key not in cache:
+            progress(f"Looking up {symbol} {expiry} option contracts")
+            cache[chain_key] = check.actual_contracts(
                 ib, symbol, expiry, args.exchange, args.currency
             )
-        contracts = [contract for contract in contracts_by_expiry[expiry] if contract.right.upper() == right]
-        return check.chain_quotes(ib, contracts, args.wait, args.exchange, current_spot,
-                                  historical_vol, args.risk_free_rate)
+        quote_key = (chain_key, right, current_spot, historical_vol)
+        if quote_key not in cache:
+            contracts = [contract for contract in cache[chain_key] if contract.right.upper() == right]
+            batch_size = check.CHAIN_QUOTE_BATCH_SIZE
+            batches = math.ceil(len(contracts) / batch_size)
+            quotes = []
+            for index in range(batches):
+                batch = contracts[index * batch_size:(index + 1) * batch_size]
+                progress(f"Quoting {symbol} {expiry} {right} strikes · batch {index + 1}/{batches}")
+                result = quote_replacement_batch(ib, batch, args, current_spot, historical_vol)
+                LOGGER.debug("Batch returned %d IBKR deltas, %d estimated deltas, %d missing",
+                             sum(q.delta is not None and not q.delta_estimated for q in result),
+                             sum(q.delta_estimated for q in result),
+                             sum(q.delta is None for q in result))
+                quotes.extend(result)
+            cache[quote_key] = quotes
+        return cache[quote_key]
 
     def later_expiry(expiry, target):
-        return check.next_later_expiry(
-            ib, symbol, expiry, args.exchange, args.currency, target_expiry=target
+        key = ("roll expiry", symbol, args.currency, expiry, target)
+        if key not in cache:
+            progress(f"Looking up {symbol} monthly expiries after {expiry}")
+            cache[key] = check.next_later_expiry(
+                ib, symbol, expiry, args.exchange, args.currency, target_expiry=target
+            )
+        return cache[key]
+
+    def refine_replacement(quote, current_spot):
+        greeks = quote.computation
+        quote.computation = complete_computation(
+            ib, quote.contract, greeks, quote.mid_price,
+            greek_value(greeks, "undPrice") or current_spot, args.exchange,
         )
+        apply_option_greeks(quote, quote.computation, current_spot, historical_vol, args.risk_free_rate)
 
-    review = propose_trade(legs, spot, historical_vol, args, stock_positions, later_expiry, replacement_quotes)
-    for right, replacement in review.replacements.items():
-        if replacement is not None and not replacement.delta_estimated:
-            try:
-                greeks, _, _ = check.request_model(ib, replacement.contract, args.wait, args.exchange)
-                if greeks is not None:
-                    review.replacement_greeks[right] = greeks
-            except Exception:
-                logging.exception("Additional Greeks unavailable for %s %s", symbol, right)
-    return review
+    return propose_trade(legs, spot, historical_vol, args, stock_positions, later_expiry,
+                         replacement_quotes, refine_replacement)
 
 
-def propose_trade(legs, spot, historical_vol, args, stock_positions, later_expiry, replacement_quotes):
+def propose_trade(legs, spot, historical_vol, args, stock_positions, later_expiry, replacement_quotes,
+                  refine_replacement=None):
     rule_decision = check.decision(
         legs, spot, historical_vol, args.vol_spike_ratio, args.threat_delta,
         args.close_delta, args.hedge_max_call_delta
@@ -248,6 +413,14 @@ def propose_trade(legs, spot, historical_vol, args, stock_positions, later_expir
             else args.target_delta
         )
         replacement = check.nearest_delta(quotes, right, target_delta)
+        if replacement is not None and refine_replacement:
+            refine_replacement(replacement, spot)
+            if replacement.abs_delta is None or replacement.abs_delta > target_delta + 1e-9:
+                replacement = check.nearest_delta(
+                    (quote for quote in quotes if not quote.delta_estimated), right, target_delta
+                )
+                if replacement is not None:
+                    refine_replacement(replacement, spot)
         if replacement is not None:
             replacements[right] = replacement
             continue
@@ -267,7 +440,7 @@ def propose_trade(legs, spot, historical_vol, args, stock_positions, later_expir
         hedge_shares = math.ceil(abs(call.delta) * abs(call.quantity) * multiplier)
     return GroupReview(
         spot, historical_vol, action, reasons, stock_shares, hedge_shares,
-        replacements, replacement_issues, {},
+        replacements, replacement_issues,
     )
 
 
@@ -278,7 +451,7 @@ def multiplier(contract):
 
 def delta_landmarks(leg, rate):
     """Invert the spot-check's Black–Scholes fallback at fixed expiry and IV."""
-    volatility = leg.implied_volatility
+    volatility = leg.implied_volatility or leg.fallback_volatility
     if not volatility or volatility <= 0 or leg.strike <= 0:
         return []
     years = max(leg.dte, 1) / 365
@@ -297,6 +470,7 @@ def delta_landmarks(leg, rate):
 
 def leg_details(leg, spot, rate, change):
     return {
+        "contractId": getattr(leg.contract, "conId", 0),
         "right": leg.right,
         "strike": leg.strike,
         "expiry": check.parse_expiry(leg.expiry).isoformat(),
@@ -305,9 +479,11 @@ def leg_details(leg, spot, rate, change):
         "delta": check.signed_short_delta(leg),
         "deltaEstimated": leg.delta_estimated,
         "theta": leg.theta,
+        "thetaEstimated": leg.theta_estimated,
         "gamma": leg.gamma,
         "vega": leg.vega,
         "iv": leg.implied_volatility,
+        "ivSource": leg.iv_source,
         "premium": leg.mid_price if leg.mid_price is not None else leg.premium,
         "premiumSource": "Bid/ask mid" if leg.mid_price is not None else "Quote fallback",
         "breached": check.is_strike_breach(leg, spot),
@@ -316,7 +492,16 @@ def leg_details(leg, spot, rate, change):
     }
 
 
-def position_details(legs, spot, rate, shares, changes):
+def iv_move_bound(leg, spot):
+    """Approximate a one-standard-deviation move to this leg's expiration."""
+    iv = leg.implied_volatility
+    if spot is None or spot <= 0 or iv is None or iv <= 0 or leg.dte == 0:
+        return None
+    move = spot * iv * math.sqrt(leg.dte / 365)
+    return max(0, spot - move) if leg.right == "P" else spot + move
+
+
+def position_details(legs, spot, rate, shares, changes, wings=()):
     prices = [
         leg.mid_price if leg.mid_price is not None else leg.premium
         for leg in legs.values()
@@ -327,13 +512,25 @@ def position_details(legs, spot, rate, shares, changes):
     ]
     combo_delta = check.combo_position_delta(legs)
     theta = [leg.theta for leg in legs.values()]
+    premium_legs = [*legs.values(), *wings]
+    time_premiums = []
+    for leg in premium_legs:
+        quote = leg.premium if leg.premium is not None else leg.mid_price
+        premium = extrinsic_premium(quote, spot, leg.strike, leg.right)
+        multiplier_value = safe_int(getattr(leg.contract, "multiplier", None), default=100)
+        time_premiums.append(None if premium is None else -premium * leg.quantity * multiplier_value)
+    combo_premium = sum(time_premiums) if all(premium is not None for premium in time_premiums) else None
     return {
         "legs": [leg_details(legs[right], spot, rate, changes.get(right)) for right in ("P", "C")],
         "shares": shares,
         "netDelta": sum(share_deltas) + shares if len(share_deltas) == len(legs) else None,
         "comboDelta": combo_delta + shares / multiplier(legs["P"].contract) if combo_delta is not None else None,
         "thetaSum": sum(theta) if all(value is not None for value in theta) else None,
+        "comboPremium": combo_premium,
+        "premiumWings": [{"right": leg.right, "strike": leg.strike, "quantity": leg.quantity}
+                         for leg in wings],
         "move": check.implied_move_limits(spot, *prices),
+        "ivMove": [iv_move_bound(legs[right], spot) for right in ("P", "C")],
     }
 
 
@@ -345,12 +542,15 @@ def review_details(account, symbol, legs, review, rate):
         if quote is None:
             continue
         original = legs[right]
+        greeks = getattr(quote, "computation", None)
         updated[right] = DashboardLeg(
             quote.contract, original.quantity, delta=quote.delta, theta=quote.theta,
             implied_volatility=quote.implied_volatility, premium=quote.quote_price,
-            mid_price=quote.mid_price, gamma=greek_value(review.replacement_greeks.get(right), "gamma"),
-            vega=greek_value(review.replacement_greeks.get(right), "vega"),
+            mid_price=quote.mid_price, gamma=greek_value(greeks, "gamma"),
+            vega=greek_value(greeks, "vega"),
             delta_estimated=quote.delta_estimated,
+            theta_estimated=getattr(quote, "theta_estimated", False),
+            iv_source=getattr(greeks, "iv_source", None), fallback_volatility=review.historical_vol,
         )
         changes[right] = "Replace"
         if original.mid_price is not None and quote.mid_price is not None:
@@ -374,7 +574,7 @@ def review_details(account, symbol, legs, review, rate):
         "historicalVol": review.historical_vol,
         "action": review.action_label,
         "reasons": review.reasons,
-        "current": position_details(legs, review.spot, rate, review.stock_shares, {}),
+        "current": position_details(legs, review.spot, rate, review.stock_shares, {}, review.wings),
         "proposed": proposed,
         "issues": review.replacement_issues,
         "tradeShares": review.hedge_shares - review.stock_shares,
@@ -390,6 +590,7 @@ def portfolio_row(position):
         "symbol": contract.symbol,
         "description": contract.localSymbol or contract.symbol,
         "type": contract.secType,
+        "strike": contract.strike if contract.secType in {"OPT", "FOP", "WAR"} else None,
         "currency": contract.currency,
         "quantity": float(position.position),
         "averageCost": float(position.avgCost) if check.valid_number(position.avgCost) else None,
@@ -418,58 +619,169 @@ def option_pairs(options):
         yield put.symbol, f"P {put.expiry} / C {call.expiry}", {"P": put, "C": call}
 
 
-def collect_live(args, progress):
-    ib = check.IB()
-    try:
-        ib.connect(args.host, args.port, clientId=args.client_id, timeout=8, readonly=True)
-        ib.RequestTimeout = 30
-        ib.reqMarketDataType(args.market_data_type)
-        positions = [
-            position for position in ib.positions()
-            if position.position and (not args.account or position.account == args.account)
-            and (not args.symbol or position.contract.symbol.upper() == args.symbol.upper())
-        ]
-        if args.account and args.account not in ib.managedAccounts():
-            raise ValueError("The selected account is unavailable on this IBKR connection.")
-        stock = defaultdict(list)
-        option_groups = defaultdict(list)
-        for position in positions:
-            contract = position.contract
-            underlying = (position.account, contract.symbol.upper(), contract.currency)
-            if contract.secType == "STK":
-                stock[underlying].append(position)
-            if contract.secType == "OPT" and position.position < 0:
-                try:
-                    check.parse_expiry(contract.lastTradeDateOrContractMonth)
-                except ValueError:
-                    continue
-                option_groups[(*underlying, contract.tradingClass, multiplier(contract))].append(position)
+def match_wings(pairs, long_options):
+    """Allocate same-expiry outer longs to the nearest short, once per contract."""
+    longs = [DashboardLeg(position.contract, float(position.position)) for position in long_options]
+    remaining = [leg.quantity for leg in longs]
+    needed = {(index, right): abs(leg.quantity)
+              for index, (_, _, legs) in enumerate(pairs) for right, leg in legs.items()}
+    candidates = []
+    for index, (_, _, legs) in enumerate(pairs):
+        for wing_index, wing in enumerate(longs):
+            short = legs.get(wing.right)
+            if short is None or wing.expiry != short.expiry:
+                continue
+            distance = (wing.strike - short.strike) * (1 if short.right == "C" else -1)
+            if distance > 0:
+                candidates.append((distance, index, wing_index))
+    wings = defaultdict(list)
+    for _, index, wing_index in sorted(candidates):
+        wing = longs[wing_index]
+        key = (index, wing.right)
+        quantity = min(needed[key], remaining[wing_index])
+        if quantity > 0:
+            wings[index].append(DashboardLeg(wing.contract, quantity))
+            needed[key] -= quantity
+            remaining[wing_index] -= quantity
+    return wings
 
-        reviews = []
-        warnings = []
-        unpaired = 0
-        for (account, _, currency, _, _), options in sorted(option_groups.items()):
-            pairs = list(option_pairs(options))
-            unpaired += len(options) - 2 * len(pairs)
-            for symbol, expiry, legs in pairs:
-                progress(f"Reviewing {symbol} · {expiry}")
-                try:
-                    group_args = argparse.Namespace(**vars(args))
-                    group_args.currency = currency or args.currency
-                    review = review_group(ib, symbol, legs, group_args, stock[(account, symbol, currency)])
-                    reviews.append(review_details(account, symbol, legs, review, args.risk_free_rate))
-                except Exception:
-                    # Preserve the portfolio and the other reviews on a per-pair data failure.
-                    warnings.append(f"{symbol} · {expiry} could not be reviewed. See the service log.")
-                    logging.exception("IBKR review failed for %s %s", symbol, expiry)
-        return {
-            "positions": [portfolio_row(position) for position in positions],
-            "reviews": reviews,
-            "warnings": warnings,
-            "unpaired": unpaired,
-        }
-    finally:
-        ib.disconnect()
+
+def collect_live(ib, args, progress, publish_positions):
+    progress("Reading positions from the IBKR session")
+    positions = [
+        position for position in ib.positions()
+        if position.position and (not args.account or position.account == args.account)
+        and (not args.symbol or position.contract.symbol.upper() == args.symbol.upper())
+    ]
+    if args.account and args.account not in ib.managedAccounts():
+        raise ValueError("The selected account is unavailable on this IBKR connection.")
+    rows = [portfolio_row(position) for position in positions]
+    LOGGER.debug("Received %d open positions", len(rows))
+    publish_positions(rows)
+    cache = {}
+    stock = defaultdict(list)
+    option_groups = defaultdict(list)
+    long_options = defaultdict(list)
+    for position in positions:
+        contract = position.contract
+        underlying = (position.account, contract.symbol.upper(), contract.currency)
+        if contract.secType == "STK":
+            stock[underlying].append(position)
+        if contract.secType == "OPT":
+            try:
+                check.parse_expiry(contract.lastTradeDateOrContractMonth)
+            except ValueError:
+                continue
+            key = (*underlying, contract.tradingClass, multiplier(contract))
+            if position.position < 0:
+                option_groups[key].append(position)
+            else:
+                long_options[key].append(position)
+
+    reviews = []
+    reviewed = []
+    warnings = []
+    unpaired = 0
+    for key, options in sorted(option_groups.items()):
+        account, _, currency, _, _ = key
+        pairs = list(option_pairs(options))
+        wings_by_pair = match_wings(pairs, long_options.get(key, ()))
+        unpaired += len(options) - 2 * len(pairs)
+        for index, (symbol, expiry, legs) in enumerate(pairs):
+            progress(f"Reviewing {symbol} · {expiry}")
+            try:
+                group_args = argparse.Namespace(**vars(args))
+                group_args.currency = currency or args.currency
+                review = review_group(ib, symbol, legs, group_args, stock[(account, symbol, currency)],
+                                      progress=progress, cache=cache)
+                review.wings = wings_by_pair[index]
+                for wing in review.wings:
+                    try:
+                        _, wing.premium, wing.mid_price = request_position_quote(ib, wing, group_args, cache, progress)
+                    except Exception:
+                        if not ib.isConnected():
+                            raise
+                        LOGGER.exception("Wing quote unavailable for %s %s %s %g",
+                                         wing.symbol, wing.expiry, wing.right, wing.strike)
+                LOGGER.debug("%s %s decision: %s", symbol, expiry, review.action_label)
+                reviews.append(review_details(account, symbol, legs, review, args.risk_free_rate))
+                reviewed.append((account, symbol, legs, review))
+            except Exception as exc:
+                if not ib.isConnected():
+                    raise ConnectionError("IBKR disconnected during the position review.") from exc
+                # Preserve the portfolio and the other reviews on a per-pair data failure.
+                warnings.append(f"{symbol} · {expiry} could not be reviewed. See the service log.")
+                logging.exception("IBKR review failed for %s %s", symbol, expiry)
+    snapshot = {
+        "positions": rows,
+        "reviews": reviews,
+        "warnings": warnings,
+        "unpaired": unpaired,
+    }
+    return snapshot, reviewed
+
+
+def missing_premiums(reviewed):
+    missing = {}
+    for _, _, legs, review in reviewed:
+        quotes = [(leg, "premium") for leg in (*legs.values(), *review.wings)]
+        quotes.extend((quote, "quote_price") for quote in review.replacements.values() if quote is not None)
+        for quote, fallback in quotes:
+            if quote.mid_price is not None or getattr(quote, fallback) is not None:
+                continue
+            contract = quote.contract
+            key = contract.conId or (contract.symbol, contract.lastTradeDateOrContractMonth,
+                                     contract.right, contract.strike, contract.exchange, contract.currency)
+            missing.setdefault(key, []).append((quote, fallback))
+    return missing
+
+
+def premium_warnings(missing):
+    warnings = []
+    for entries in missing.values():
+        contract = entries[0][0].contract
+        expiry = check.parse_expiry(contract.lastTradeDateOrContractMonth).isoformat()
+        side = "call" if contract.right.upper() == "C" else "put"
+        warnings.append(f"Missing premium for {contract.symbol} {expiry} {contract.strike:g} {side}.")
+    return warnings
+
+
+def retry_premiums(ib, missing, args, active):
+    """Request quote ticks and give bid/ask time to arrive independently of Greeks."""
+    fallbacks = {}
+    for attempt in range(2):
+        pending = list(missing)
+        for start in range(0, len(pending), check.CHAIN_QUOTE_BATCH_SIZE):
+            if not active() or not ib.isConnected():
+                return
+            subscriptions = {}
+            try:
+                for key in pending[start:start + check.CHAIN_QUOTE_BATCH_SIZE]:
+                    contract = check.market_contract(missing[key][0][0].contract, args.exchange)
+                    if attempt and contract.conId:
+                        contract.exchange = args.exchange
+                    LOGGER.debug("Retrying premium for %s %s %s %g on %s · attempt %d",
+                                 contract.symbol, contract.lastTradeDateOrContractMonth, contract.right,
+                                 contract.strike, contract.exchange, attempt + 1)
+                    subscriptions[key] = (contract, ib.reqMktData(contract, "", False, False))
+                deadline = time.monotonic() + max(1, args.wait)
+                while active() and ib.isConnected() and time.monotonic() < deadline:
+                    if all(check.bid_ask_mid(ticker) is not None for _, ticker in subscriptions.values()):
+                        break
+                    ib.sleep(.25)
+                for key, (_, ticker) in subscriptions.items():
+                    mid = check.bid_ask_mid(ticker)
+                    premium = option_premium(ticker, check.available_greeks(ticker))
+                    if premium is not None:
+                        fallbacks[key] = premium
+                    if mid is not None or (attempt and key in fallbacks):
+                        for quote, fallback in missing.pop(key):
+                            quote.mid_price = mid
+                            setattr(quote, fallback, fallbacks.get(key))
+            finally:
+                if ib.isConnected():
+                    for contract, _ in subscriptions.values():
+                        ib.cancelMktData(contract)
 
 
 def collect_demo(args):
@@ -515,44 +827,137 @@ def collect_demo(args):
 
 def create_app(args):
     app = Flask(__name__, static_folder=None)
-    lock = threading.Lock()
+    lock = threading.Condition()
     startup = args.ruleset.expanduser().resolve()
     _, default_ruleset = available_rulesets(startup)
     state = {"status": "idle", "message": "", "snapshot": None, "updatedAt": None,
-             "ruleset": default_ruleset, "snapshotRuleset": None}
+             "ruleset": default_ruleset, "snapshotRuleset": None, "snapshotRulesetKey": None,
+             "revision": 0, "positionsPreview": None,
+             "premiumWarnings": [], "retryingPremiums": False, "cached": False}
+    catalog = {}
+    snapshots = {}
+    ib = None
+    jobs = asyncio.Queue()
+    worker_loop = None
+    worker_thread = None
+    stopping = threading.Event()
+
+    def update_state(**values):
+        state.update(**values, revision=state["revision"] + 1)
+        lock.notify_all()
 
     def progress(message):
+        LOGGER.debug("%s", message)
         with lock:
             state["message"] = message
 
-    def refresh(path, filename):
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
+    def publish_positions(rows):
+        with lock:
+            update_state(positionsPreview=rows)
+
+    def live_snapshot(config):
+        nonlocal ib
+        if ib is None:
+            ib = check.IB()
+            ib.RequestTimeout = 30
+            ib.disconnectedEvent += lambda: LOGGER.debug("IBKR session disconnected")
+        for attempt in range(2):
+            if ib.isConnected():
+                LOGGER.debug("Reusing IBKR session for client %s", config.client_id)
+            else:
+                progress(f"Connecting to IBKR at {config.host}:{config.port} · client {config.client_id}")
+                ib.connect(config.host, config.port, clientId=config.client_id, timeout=8, readonly=True)
+                ib.reqMarketDataType(config.market_data_type)
+            try:
+                snapshot = collect_live(ib, config, progress, publish_positions)
+                if not ib.isConnected():
+                    raise ConnectionError("IBKR disconnected during the refresh.")
+                return snapshot
+            except Exception:
+                if attempt or ib.isConnected():
+                    raise
+                progress("IBKR connection dropped · retrying refresh")
+
+    def refresh(key, path, filename):
+        started = time.monotonic()
         try:
+            progress(f"Loading ruleset {filename}")
             try:
                 config = load_spot_check_rules(args, path)
             except (OSError, ValueError, RuntimeError) as exc:
                 app.logger.warning("Could not load ruleset %s: %s", path, exc)
                 with lock:
-                    state.update(status="error", message=f"Could not load ruleset {filename}.")
+                    update_state(status="error", message=f"Could not load ruleset {filename}.")
                 return
-            snapshot = collect_demo(config) if config.demo else collect_live(config, progress)
+            snapshot, reviewed = (collect_demo(config), []) if config.demo else live_snapshot(config)
+            missing = missing_premiums(reviewed)
+            data = dict(status="ready", message="", snapshot=snapshot, snapshotRuleset=filename,
+                        snapshotRulesetKey=key,
+                        updatedAt=datetime.now(timezone.utc).isoformat(), positionsPreview=None,
+                        premiumWarnings=premium_warnings(missing), retryingPremiums=bool(missing))
+            entry = (time.monotonic() + RULESET_CACHE_TTL, data)
             with lock:
-                state.update(status="ready", message="", snapshot=snapshot, snapshotRuleset=filename,
-                             updatedAt=datetime.now(timezone.utc).isoformat())
+                snapshots[key] = entry
+                update_state(**data, cached=False)
+            LOGGER.debug("Refresh finished in %.1fs with %d reviews and %d warnings",
+                         time.monotonic() - started, len(snapshot["reviews"]), len(snapshot["warnings"]))
         except Exception as exc:
             app.logger.exception("Portfolio refresh failed")
             message = (
-                f"IBKR connection failed at {args.host}:{args.port}. Check TWS or Gateway and its API settings."
+                f"IBKR connection failed at {args.host}:{args.port}. Check TWS or Gateway and confirm client ID {args.client_id} is available."
                 if isinstance(exc, (ConnectionError, OSError, TimeoutError))
                 else str(exc) if isinstance(exc, ValueError)
                 else "Portfolio refresh failed. See the service log for details."
             )
             with lock:
-                state.update(status="error", message=message)
+                update_state(status="error", message=message)
+            return
+
+        if missing:
+            def active():
+                with lock:
+                    return not stopping.is_set() and state["status"] == "ready" and snapshots.get(key) is entry
+
+            initial_count = len(missing)
+            try:
+                retry_premiums(ib, missing, config, active)
+            except Exception:
+                LOGGER.exception("Background premium retry failed")
+            with lock:
+                if snapshots.get(key) is entry:
+                    changes = dict(premiumWarnings=premium_warnings(missing), retryingPremiums=False)
+                    if len(missing) < initial_count:
+                        changes["snapshot"] = {**snapshot, "reviews": [
+                            review_details(*item, config.risk_free_rate) for item in reviewed
+                        ]}
+                        changes["updatedAt"] = datetime.now(timezone.utc).isoformat()
+                    data.update(**changes)
+                    if state["status"] == "ready" and state["ruleset"] == key:
+                        update_state(**changes)
+
+    def run_worker(loop):
+        # Run the event loop while waiting so IBKR can deliver socket and position
+        # updates between refreshes. The synchronous IB helpers run on this same thread.
+        asyncio.set_event_loop(loop)
+        try:
+            while (job := loop.run_until_complete(jobs.get())) is not None:
+                refresh(*job)
         finally:
+            if ib is not None:
+                ib.disconnect()
+                loop.run_until_complete(asyncio.sleep(0))
             loop.close()
             asyncio.set_event_loop(None)
+
+    def stop_worker():
+        stopping.set()
+        with lock:
+            if worker_loop is None or worker_loop.is_closed():
+                return
+            worker_loop.call_soon_threadsafe(jobs.put_nowait, None)
+        worker_thread.join(timeout=2)
+
+    app.extensions["stop_portfolio_worker"] = stop_worker
 
     @app.before_request
     def require_loopback_host():
@@ -567,6 +972,10 @@ def create_app(args):
     @app.get("/")
     def dashboard():
         return Response(PAGE, mimetype="text/html")
+
+    @app.get("/favicon.svg")
+    def favicon():
+        return Response(FAVICON, mimetype="image/svg+xml")
 
     @app.get("/backtest")
     def backtest_page():
@@ -602,7 +1011,15 @@ def create_app(args):
 
     @app.route("/api/portfolio", methods=["GET", "POST"])
     def portfolio():
-        rulesets, default = available_rulesets(startup)
+        nonlocal worker_loop, worker_thread
+        wait_revision = request.args.get("after", type=int)
+        if request.method == "GET" and wait_revision is not None:
+            with lock:
+                if catalog:
+                    lock.wait_for(lambda: state["revision"] != wait_revision or
+                                  (state["status"] != "loading" and not state["retryingPremiums"]),
+                                  timeout=PORTFOLIO_WAIT)
+                    return jsonify(**state, **catalog)
         if request.method == "POST":
             # A request from this dashboard includes the custom header, which
             # prevents other origins from triggering IBKR work via a form.
@@ -611,21 +1028,47 @@ def create_app(args):
             payload = request.get_json(silent=True) if request.is_json else {}
             if not isinstance(payload, dict):
                 return jsonify(error="Invalid ruleset selection."), 400
-            with lock:
+            action = payload.get("action", "refresh")
+            if action not in ("select", "refresh", "reload"):
+                return jsonify(error="Invalid portfolio action."), 400
+        with lock:
+            if state["status"] != "loading" or not catalog:
+                rulesets, default = available_rulesets(startup)
+                catalog.update(demo=args.demo, marketDataType=args.market_data_type, deltaLevels=DELTA_LEVELS,
+                               defaultRuleset=default,
+                               rulesets=[{"key": key, "name": name, "file": path.name if key == "@startup" else key}
+                                         for key, (path, name) in rulesets.items()])
+            if request.method == "POST" and state["status"] != "loading":
                 current = state["ruleset"]
                 key = payload.get("ruleset", current if current in rulesets else default)
                 if not isinstance(key, str) or key not in rulesets:
                     return jsonify(error="This ruleset is unavailable. Reload the page to update the list."), 400
-                if state["status"] != "loading":
-                    path, _ = rulesets[key]
-                    filename = path.name if key == "@startup" else key
-                    state.update(status="loading", message=f"Reviewing positions with {filename}", ruleset=key)
-                    threading.Thread(target=refresh, args=(path, filename), daemon=True).start()
-        with lock:
-            return jsonify(**state, demo=args.demo, marketDataType=args.market_data_type,
-                           deltaLevels=DELTA_LEVELS, defaultRuleset=default,
-                           rulesets=[{"key": key, "name": name, "file": path.name if key == "@startup" else key}
-                                     for key, (path, name) in rulesets.items()])
+                path, _ = rulesets[key]
+                filename = path.name if key == "@startup" else key
+                now = time.monotonic()
+                for cached_key, (expires_at, _) in list(snapshots.items()):
+                    if now >= expires_at or cached_key not in rulesets:
+                        del snapshots[cached_key]
+                if action == "reload":
+                    snapshots.clear()
+                    LOGGER.debug("Cleared ruleset snapshot cache")
+                if action == "select" and key in snapshots:
+                    _, data = snapshots[key]
+                    update_state(**data, ruleset=key, cached=True)
+                    LOGGER.debug("Reused cached snapshot for %s", filename)
+                    return jsonify(**state, **catalog)
+                snapshots.pop(key, None)
+                update_state(status="loading", message=f"Reviewing positions with {filename}", ruleset=key,
+                             positionsPreview=None, premiumWarnings=[], retryingPremiums=False, cached=False)
+                if worker_loop is None:
+                    worker_loop = asyncio.new_event_loop()
+                    worker_thread = threading.Thread(target=run_worker, args=(worker_loop,),
+                                                     name="portfolio-refresh", daemon=True)
+                    worker_thread.start()
+                worker_loop.call_soon_threadsafe(jobs.put_nowait, (key, path, filename))
+            elif request.method == "POST":
+                LOGGER.debug("Refresh already running for %s", state["ruleset"])
+            return jsonify(**state, **catalog)
 
     return app
 
@@ -636,21 +1079,29 @@ def main():
     parser.add_argument("--web-port", type=int, default=8088)
     parser.add_argument("--account", help="Limit the portfolio to one IBKR account")
     parser.add_argument("--demo", action="store_true", help="Use sample positions without connecting to IBKR")
+    parser.add_argument("--debug", action="store_true", help="Log IBKR refresh steps and timings")
     args = parser.parse_args()
+    if args.debug:
+        logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+        LOGGER.setLevel(logging.DEBUG)
     try:
         load_spot_check_rules(args, args.ruleset.expanduser().resolve())
     except (OSError, ValueError, RuntimeError) as exc:
         parser.error(f"could not load ruleset {args.ruleset}: {exc}")
-    create_app(args).run(host="127.0.0.1", port=args.web_port, threaded=True)
+    app = create_app(args)
+    try:
+        app.run(host="127.0.0.1", port=args.web_port, threaded=True)
+    finally:
+        app.extensions["stop_portfolio_worker"]()
 
 
-PAGE = r"""<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Short Strangle Desk</title>
-<style>
+FAVICON = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 34 34">
+  <rect x=".5" y=".5" width="33" height="33" rx="8.5" fill="#16283a" stroke="#375d7f"/>
+  <path fill="#79baff" fill-rule="evenodd" d="M15 8h4l6 17H9zm2 4-3.3 10h6.6z"/>
+</svg>"""
+
+
+PANOPTICON_THEME = r"""
   :root {
     color-scheme: dark;
     --bg: #0c1119; --panel: #131b27; --inset: #0f1722; --line: #28374a;
@@ -660,20 +1111,30 @@ PAGE = r"""<!doctype html>
     --mono: "Cascadia Mono", Consolas, monospace;
     font: 15px/1.45 "Segoe UI", Arial, sans-serif;
   }
+"""
+
+
+PAGE = r"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Panopticon</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<style>""" + PANOPTICON_THEME + r"""
   * { box-sizing: border-box; }
   body { margin: 0; min-width: 290px; background: var(--bg); color: var(--text); }
   body > header { border-bottom: 1px solid var(--line); background: #101723; }
   .bar, main, .workspace-tabs { width: min(1540px, 100%); margin: auto; padding-inline: clamp(14px, 3vw, 46px); }
   .bar { min-height: 74px; display: flex; align-items: center; justify-content: space-between; gap: 12px; }
-  .brand, .connection, .heading, .card-head, .strike-row, .card-tags { display: flex; align-items: center; gap: 12px; }
+  .brand, .connection, .block-heading, .card-head, .strike-row, .card-tags { display: flex; align-items: center; gap: 12px; }
   .brand strong { font-size: 15px; letter-spacing: .12em; text-transform: uppercase; }
   .logo { width: 34px; height: 34px; display: grid; place-items: center; border: 1px solid #375d7f; border-radius: 9px; color: var(--blue); background: #16283a; font: bold 22px var(--mono); }
   .connection { flex-wrap: wrap; justify-content: flex-end; color: var(--muted); font-size: 13px; }
   .workspace-tabs { display: flex; flex-wrap: wrap; gap: 7px; padding-block: 0 11px; }
   .workspace-tabs button { background: transparent; color: var(--muted); }
   .workspace-tabs button[aria-selected="true"] { background: #1b2a3c; color: var(--text); border-color: #52779c; }
-  #backtest-workspace { margin-top: 20px; }
-  #backtest-frame { display: block; width: 100%; min-height: 560px; border: 1px solid var(--line); border-radius: 11px; }
+  #backtest-frame { display: block; width: 100%; min-height: 560px; border: 0; background: var(--bg); }
   .feed { display: inline-flex; gap: 8px; align-items: center; }
   .feed::before { content: ""; width: 8px; height: 8px; background: var(--blue); border-radius: 50%; }
   .feed[data-status="ready"]::before { background: var(--green); }
@@ -690,19 +1151,22 @@ PAGE = r"""<!doctype html>
   h1, h2, h3, p { margin: 0; }
   h1 { font-size: clamp(29px, 3.2vw, 45px); letter-spacing: -.035em; line-height: 1.12; }
   h2 { font-size: 19px; }
-  .heading { justify-content: space-between; align-items: end; margin-bottom: 21px; flex-wrap: wrap; }
-  .heading p { color: var(--muted); margin-top: 6px; }
-  .filters { display: flex; flex-wrap: wrap; gap: 12px; min-width: 0; }
+  #review { display: grid; gap: 18px; }
+  .strangle-block { min-width: 0; border: 1px solid var(--line); background: var(--inset); border-radius: 11px; padding: 12px; }
+  .block-heading { justify-content: space-between; flex-wrap: wrap; margin-bottom: 10px; }
+  .block-heading h2 { font-size: 19px; }
+  .block-heading h2 strong { font-family: var(--mono); }
+  .block-heading p { color: var(--muted); font-size: 12px; margin-top: 3px; }
   .picker { display: grid; gap: 5px; max-width: 100%; }
   .picker select { max-width: min(360px, 100%); }
+  .ruleset-controls { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; max-width: 100%; }
   .label { font-size: 11px; font-weight: 700; letter-spacing: .095em; text-transform: uppercase; color: var(--muted); }
-  .tiles { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-bottom: 15px; }
-  .tile, .card, .portfolio, .notice {
+  .card, .portfolio, .notice {
     border-radius: 11px; border: 1px solid var(--line); background: var(--panel);
   }
-  .tile { display: grid; gap: 4px; padding: 12px 15px; }
-  .tile strong { font: 600 clamp(14px, 1.8vw, 21px) var(--mono); overflow-wrap: anywhere; }
   .notice { padding: 12px 15px; margin-bottom: 15px; color: var(--muted); }
+  .notice[role="status"] { color: #ffdc73; }
+  .notice.warning { color: var(--amber); border-color: #715439; }
   .notice.error { border-color: #884655; color: #ffb4bc; }
   .panels { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 15px; align-items: stretch; }
   .card { min-width: 0; border-top-color: #476480; overflow: hidden; }
@@ -715,8 +1179,9 @@ PAGE = r"""<!doctype html>
   .positive { color: var(--green); }
   .dial { position: relative; background: radial-gradient(ellipse at 50% 86%, #1b2939, transparent 64%), #101823; }
   canvas { width: 100%; height: auto; display: block; aspect-ratio: 2.12; }
-  .spot { pointer-events: none; position: absolute; text-align: center; inset: 79% 0 auto; display: grid; gap: 2px; }
-  .spot strong { font: 700 clamp(21px, 3.5vw, 41px)/1 var(--mono); letter-spacing: -.055em; }
+  .dial-readout { pointer-events: none; position: absolute; text-align: center; inset: 82% 0 auto; display: flex; justify-content: center; gap: clamp(12px, 4vw, 42px); }
+  .dial-readout div { display: grid; gap: 2px; }
+  .dial-readout strong { font: 700 clamp(16px, 2.5vw, 32px)/1 var(--mono); }
   .strike-row { display: grid; grid-template-columns: 1fr 1fr; border-block: 1px solid var(--line); gap: 0; }
   .strike { padding: 10px 15px; display: flex; justify-content: space-between; gap: 8px; align-items: baseline; background: #101925; }
   .strike + .strike { border-left: 1px solid var(--line); }
@@ -758,7 +1223,6 @@ PAGE = r"""<!doctype html>
     .logo { flex-shrink: 0; }
     .connection { gap: 6px; }
     .connection button { font-size: 12px; }
-    .tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .card-head { padding: 13px 12px; }
     .card-body { padding-inline: 9px; }
     th, td { padding-inline: 6px; }
@@ -769,25 +1233,18 @@ PAGE = r"""<!doctype html>
 <body>
 <header>
   <div class="bar">
-    <div class="brand"><span class="logo" aria-hidden="true">Δ</span><strong>Strangle Desk</strong></div>
+    <div class="brand"><span class="logo" aria-hidden="true">Δ</span><strong>Panopticon</strong></div>
     <div class="connection" id="position-connection">
       <span class="feed" id="feed">IBKR</span>
       <button id="refresh" type="button">Refresh positions</button>
     </div>
   </div>
-  <nav class="workspace-tabs" role="tablist" aria-label="Strangle Desk views">
+  <nav class="workspace-tabs" role="tablist" aria-label="Panopticon views">
     <button id="positions-tab" type="button" role="tab" aria-controls="positions-workspace" aria-selected="true">Positions</button>
     <button id="backtest-tab" type="button" role="tab" aria-controls="backtest-workspace" aria-selected="false" tabindex="-1">Backtest</button>
   </nav>
 </header>
 <main id="positions-workspace" role="tabpanel" aria-labelledby="positions-tab">
-  <div class="heading">
-    <div><h1>Short strangle monitor</h1><p id="as-of">Waiting for portfolio snapshot</p></div>
-    <div class="filters">
-      <label class="picker"><span class="label">Ruleset</span><select id="ruleset" disabled></select></label>
-      <label class="picker" id="picker" hidden><span class="label">Position</span><select id="group"></select></label>
-    </div>
-  </div>
   <div class="notice" id="notice" role="status" aria-live="polite">Loading positions…</div>
   <div id="review"></div>
   <details class="portfolio" id="portfolio" hidden>
@@ -807,17 +1264,24 @@ const escape = value => String(value ?? "—").replace(/[&<>"']/g, char =>
 const numeric = value => typeof value === "number" && Number.isFinite(value);
 const num = (value, digits = 2) => numeric(value) ? value.toLocaleString(undefined,
   {minimumFractionDigits: digits, maximumFractionDigits: digits}) : "—";
+const strikePrice = value => numeric(value) ? value.toLocaleString(undefined,
+  {minimumFractionDigits: 2, maximumFractionDigits: 6}) : "—";
 const signed = (value, digits = 3) => numeric(value) ? (value > 0 ? "+" : "") + num(value, digits) : "—";
 const qty = value => numeric(value) ? value.toLocaleString(undefined, {maximumFractionDigits: 4}) : "—";
 const percent = value => numeric(value) ? num(value * 100, 1) + "%" : "—";
 const rightName = right => right === "P" ? "Put" : "Call";
 const rightClass = right => right === "P" ? "put" : "call";
 const marketTypes = {1: "Live", 2: "Frozen", 3: "Delayed", 4: "Delayed-frozen"};
-let snapshot, renderedAt, selectedKey, timer, levels = [], charts = [];
+const positionRules = new Map();
+const resultsByRuleset = new Map();
+const refreshQueue = [];
+let snapshot, renderedAt, rosterRuleset, defaultRuleset, revision, pendingSelection, loadingPortfolio = false;
+let levels = [], charts = [], rulesetCatalog = [], blocks = [];
+let premiumWatch;
 
 function groupKey(group) {
   return JSON.stringify([group.account, group.symbol, group.currency,
-    ...group.current.legs.map(leg => [leg.right, leg.expiry, leg.strike])]);
+    ...group.current.legs.map(leg => [leg.contractId, leg.right, leg.expiry, leg.strike])]);
 }
 
 function table(headers, rows, label) {
@@ -829,15 +1293,14 @@ function table(headers, rows, label) {
     '</tbody></table>';
 }
 
-function showPortfolio() {
-  const {positions, reviews, warnings, unpaired} = snapshot;
+function showPortfolio({positions, reviews = [], warnings = [], unpaired = 0}, preview = false) {
   $("portfolio").hidden = false;
   $("portfolio").open = !reviews.length;
   $("portfolio-title").textContent = 'IBKR positions · ' + positions.length +
     (unpaired ? ' · ' + unpaired + ' unmatched short option legs' : '');
   $("portfolio-table").innerHTML = positions.length ? table(
-    ["Instrument", "Type", "Quantity", "Avg cost", "Currency", "Account"],
-    positions.map(position => [escape(position.description), escape(position.type), qty(position.quantity),
+    ["Instrument", "Type", "Strike", "Quantity", "Avg cost", "Currency", "Account"],
+    positions.map(position => [escape(position.description), escape(position.type), strikePrice(position.strike), qty(position.quantity),
       num(position.averageCost), escape(position.currency), escape(position.account)]),
     "IBKR portfolio"
   ) : '<p class="empty">No open positions matched this view.</p>';
@@ -845,13 +1308,7 @@ function showPortfolio() {
     $("portfolio-table").insertAdjacentHTML("afterbegin", '<ul>' +
       warnings.map(warning => '<li>' + escape(warning) + '</li>').join("") + '</ul>');
   }
-  const select = $("group");
-  select.replaceChildren(...reviews.map((group, index) => new Option(
-    group.symbol + ' · ' + expiries(group) + ' · ' + group.account, index
-  )));
-  const oldIndex = reviews.findIndex(group => groupKey(group) === selectedKey);
-  select.selectedIndex = oldIndex < 0 && reviews.length ? 0 : oldIndex;
-  $("picker").hidden = reviews.length <= 1;
+  if (preview) return;
   renderReview();
 }
 
@@ -884,28 +1341,62 @@ function tradeCopy(group) {
 
 function renderReview() {
   charts = [];
-  const group = snapshot?.reviews[$("group").selectedIndex];
-  if (!group) {
+  blocks = (snapshot?.reviews || []).map(group => {
+    const key = groupKey(group);
+    const ruleset = positionRules.get(key) || rosterRuleset;
+    const result = resultsByRuleset.get(ruleset);
+    return result?.groups.has(key) ? {key, group: result.groups.get(key), ruleset, result} :
+      {key, group, ruleset: rosterRuleset, result: resultsByRuleset.get(rosterRuleset)};
+  });
+  if (!blocks.length) {
     $("review").innerHTML = '<div class="notice">No matched short put and call pairs available for review.</div>';
     return;
   }
-  selectedKey = groupKey(group);
-  const {symbol, currency, account, spot, action, current, proposed, historicalVol} = group;
-  const minDte = Math.min(...current.legs.map(leg => leg.dte));
-  const items = [["Underlying", escape(symbol) + ' · ' + escape(currency)], ["Account", escape(account)],
-    ["Nearest expiry", minDte + ' DTE'], ["Historical vol", percent(historicalVol)]];
-  const tiles = '<div class="tiles">' + items.map(([label, value]) =>
-    '<div class="tile"><span class="label">' + label + '</span><strong>' + value + '</strong></div>').join("") + '</div>';
-  $("review").innerHTML = tiles + '<div class="panels">' +
-    card("Current position", group, current, false) + card("Proposed trade", group, proposed, true) +
-    '</div><p class="model-note">Delta markers show estimated underlying prices for the listed absolute deltas, using each leg’s volatility and time to expiration. The spot needle uses the same price scale across both dials. Leg Δ is signed for the short position. Θ, Γ and Vega are per-share option Greeks. * Historical-volatility delta estimate.</p>' +
-    (current.shares && snapshot.reviews.some(other => other !== group && other.account === account &&
-      other.symbol === symbol && other.currency === currency) ?
-      '<p class="model-note">This stock position is shared with other reviews for the same underlying and account. Share-equivalent deltas across these reviews overlap.</p>' : "");
-  const range = dialRange(spot, [current, proposed].filter(Boolean));
-  charts = [...$("review").querySelectorAll("canvas")].map(canvas =>
-    ({canvas, position: canvas.id === "current-dial" ? current : proposed, spot, range}));
+  $("review").innerHTML = blocks.map(renderBlock).join("") +
+    '<p class="model-note">The white needle shows combo Δ. The longer orange needle shows put Δ and the shorter one shows call Δ. Behind the delta dial, the shaded blue needle points to Spot on the price arc. The teal IV markers show an approximate one-standard-deviation move from spot, using the put’s IV and time to expiry for the lower bound and the call’s for the upper bound. The estimated spot table models alternate prices using contract IV when available. Θ, Γ and Vega are per-share option Greeks. * Locally estimated Greek.</p>';
+  for (const block of $("review").querySelectorAll(".strangle-block")) {
+    const {group} = blocks[Number(block.dataset.position)];
+    const {current, proposed, spot} = group;
+    const positions = [current, proposed].filter(Boolean);
+    const range = dialRange(spot, positions);
+    const deltaLimit = Math.max(0.5, ...positions.flatMap(position =>
+      [position.comboDelta, ...position.legs.map(leg => leg.delta)]).filter(numeric)
+      .map(value => Math.ceil(Math.abs(value) * 2) / 2));
+    for (const canvas of block.querySelectorAll("canvas")) {
+      charts.push({canvas, position: canvas.dataset.dial === "current" ? current : proposed, spot, range, deltaLimit});
+    }
+  }
   redraw();
+}
+
+function renderBlock({group, ruleset, result}, index) {
+  const {symbol, currency, account, current, proposed, historicalVol} = group;
+  const minDte = Math.min(...current.legs.map(leg => leg.dte));
+  const premium = numeric(current.comboPremium)
+    ? current.comboPremium.toLocaleString(undefined, /^[A-Z]{3}$/.test(currency)
+      ? {style: "currency", currency, minimumFractionDigits: 2, maximumFractionDigits: 2}
+      : {minimumFractionDigits: 2, maximumFractionDigits: 2})
+    : "Unavailable";
+  const options = rulesetCatalog.map(item => '<option value="' + escape(item.key) + '"' +
+    (item.key === ruleset ? ' selected' : '') + '>' + escape(item.name === item.file ? item.file :
+      item.name + " · " + item.file) + '</option>').join("");
+  const wings = (current.premiumWings || []).map(wing =>
+    qty(wing.quantity) + ' ' + rightName(wing.right) + ' ' + strikePrice(wing.strike));
+  const heading = '<header class="block-heading"><div><h2 title="Net extrinsic premium at current quotes">Combo Premium <strong>' +
+    escape(premium) + '</strong></h2><p>' + escape(symbol) + ' · ' + escape(expiries(group)) + ' · ' + minDte +
+    ' DTE · ' + escape(account) + ' · HV ' + percent(historicalVol) + '</p>' +
+    (wings.length ? '<p>Long wings included · ' + escape(wings.join(' · ')) + '</p>' : '') +
+    (result ? '<p>' + (result.cached ? 'Cached snapshot ' : 'Snapshot ') +
+      escape(new Date(result.updatedAt).toLocaleString()) + '</p>' : '') +
+    '</div><div class="ruleset-controls"><label class="picker"><span class="label">Ruleset</span>' +
+    '<select data-ruleset>' + options + '</select></label><button type="button" data-reload ' +
+    'title="Clear cached rulesets and reload this ruleset">Reload</button></div></header>';
+  return '<section class="strangle-block" data-position="' + index + '">' + heading + '<div class="panels">' +
+    card("Current position", group, current, false) + card("Proposed trade", group, proposed, true) +
+    '</div>' + (current.shares && snapshot.reviews.filter(other => other.account === account &&
+      other.symbol === symbol && other.currency === currency).length > 1 ?
+      '<p class="model-note">This stock position is shared with other reviews for the same underlying and account. Share-equivalent deltas across these reviews overlap.</p>' : "") +
+    '</section>';
 }
 
 function card(title, group, position, proposed) {
@@ -917,44 +1408,56 @@ function card(title, group, position, proposed) {
   const start = '<section class="card' + (proposed ? ' proposed' : '') + '"><div class="card-head">' +
     '<h2>' + title + '</h2><div class="card-tags">' + badge + '</div></div>';
   if (!position) return start + '<div class="empty">' + copy + '</div></section>';
-  const canvasId = proposed ? "proposed-dial" : "current-dial";
-  const dial = '<div class="dial"><canvas id="' + canvasId + '" role="img" aria-label="Spot ' + num(spot) +
-    ', put strike ' + num(position.legs[0].strike) + ', call strike ' + num(position.legs[1].strike) +
-    '. Delta marker prices are listed below."></canvas><div class="spot"><span class="label">Spot · ' +
-    escape(currency) + '</span><strong>' + num(spot) + '</strong></div></div>';
+  const view = proposed ? "proposed" : "current";
+  const [put, call] = position.legs;
+  const [ivLow, ivHigh] = position.ivMove || [];
+  const dial = '<div class="dial"><canvas data-dial="' + view + '" role="img" aria-label="Combo delta ' +
+    signed(position.comboDelta) + ', short put delta ' + signed(put.delta) + ', short call delta ' +
+    signed(call.delta) + ', spot ' + num(spot) + ', put strike ' + strikePrice(put.strike) +
+    ', call strike ' + strikePrice(call.strike) + ', IV move lower bound ' + num(ivLow) +
+    ', upper bound ' + num(ivHigh) + '"></canvas><div class="dial-readout">' +
+    '<div><span class="label">Combo Δ</span><strong>' + signed(position.comboDelta) + '</strong></div>' +
+    '<div><span class="label">Spot · ' + escape(currency) + '</span><strong>' + num(spot) + '</strong></div></div></div>';
   const strikes = '<div class="strike-row">' + position.legs.map(leg =>
     '<div class="strike"><span class="' + rightClass(leg.right) + '">' + rightName(leg.right) +
-    ' strike</span><b>' + num(leg.strike) + '</b><small' + (leg.breached ? ' class="negative" title="Short strike breached"' : '') +
+    ' strike</span><b>' + strikePrice(leg.strike) + '</b><small' + (leg.breached ? ' class="negative" title="Short strike breached"' : '') +
     '>Δ ' + signed(leg.delta) + (leg.deltaEstimated ? '*' : '') + '</small>' +
     '</div>').join("") + '</div>';
-  const legs = table(["Leg / expiry", "Qty", "Δ", "Θ/day", "Γ", "Vega", "IV", "Premium"],
+  const legs = table(["Leg / expiry", "Strike", "Qty", "Δ", "Θ/day", "Γ", "Vega", "IV", "Premium"],
     position.legs.map(leg => [
       '<span class="' + rightClass(leg.right) + '">' + rightName(leg.right) + '</span>' +
         (leg.change ? ' · ' + escape(leg.change) : '') + '<small>' + escape(leg.expiry) + '</small>',
-      qty(leg.quantity), signed(leg.delta) + (leg.deltaEstimated ? '*' : ''), signed(leg.theta, 4),
-      num(leg.gamma, 4), num(leg.vega, 4), percent(leg.iv),
+      strikePrice(leg.strike), qty(leg.quantity), signed(leg.delta) + (leg.deltaEstimated ? '*' : ''),
+      signed(leg.theta, 4) + (leg.thetaEstimated ? '*' : ''),
+      num(leg.gamma, 4), num(leg.vega, 4),
+      '<span title="' + escape(leg.ivSource || (numeric(leg.iv) ? "Sample IV" : "Contract IV unavailable")) + '">' +
+      percent(leg.iv) + '</span>',
       '<span title="' + escape(leg.premiumSource) + '">' + num(leg.premium) + '</span>'
     ]), "Leg Greeks");
   const landmarks = '<details class="landmarks"><summary>Estimated spot by |Δ|</summary><div class="details">' +
-    table(["Short leg", ...levels.map(level => level.toFixed(2))], position.legs.map(leg => [
-      '<span class="' + rightClass(leg.right) + '">' + rightName(leg.right) + '</span>',
+    table(["Short leg", "Strike", ...levels.map(level => level.toFixed(2))], position.legs.map(leg => [
+      '<span class="' + rightClass(leg.right) + '">' + rightName(leg.right) + '</span>' +
+        (!numeric(leg.iv) && leg.landmarks.length ? '<small>Historical vol</small>' : ''),
+      strikePrice(leg.strike),
       ...levels.map(level => num(leg.landmarks.find(item => item.delta === level)?.spot))
     ]), "Estimated spot prices by absolute option delta") + '</div></details>';
   const metrics = '<div class="metrics"><span>Net Δ (shares) <b>' + signed(position.netDelta, 1) +
     '</b></span><span>Combo Δ <b>' + signed(position.comboDelta) +
     '</b></span><span>ΣΘ/day <b>' + signed(position.thetaSum, 4) +
-    '</b></span><span>Implied move <b>' + (position.move ? position.move.map(value => num(value)).join(' – ') : '—') +
+    '</b></span><span>IV move (1σ) <b>' + num(ivLow) + ' – ' + num(ivHigh) +
+    '</b></span><span>Premium move <b>' + (position.move ? position.move.map(value => num(value)).join(' – ') : '—') +
     '</b></span>' + (position.shares || group.current.shares ? '<span>Stock <b>' + qty(position.shares) + ' shares</b></span>' : '') + '</div>';
   return start + dial + strikes + '<div class="card-body"><div class="details">' + legs + '</div>' +
     metrics + landmarks + copy + '</div></section>';
 }
 
 function dialRange(spot, positions) {
-  const prices = positions.flatMap(position => position.legs.flatMap(leg =>
-    [leg.strike, ...leg.landmarks.map(marker => marker.spot)])).filter(numeric);
+  const prices = positions.flatMap(position => [
+    ...position.legs.map(leg => leg.strike), ...(position.ivMove || [])
+  ]).filter(numeric);
   if (numeric(spot) && spot > 0) prices.push(spot);
   const low = Math.min(...prices), high = Math.max(...prices);
-  const pad = Math.max((high - low) * 0.10, high * 0.01);
+  const pad = Math.max((high - low) * 0.15, high * 0.01);
   return [Math.max(0, low - pad), high + pad];
 }
 
@@ -962,7 +1465,7 @@ function redraw() {
   for (const chart of charts) drawDial(chart);
 }
 
-function drawDial({canvas, position, spot, range}) {
+function drawDial({canvas, position, spot, range, deltaLimit}) {
   const {width, height} = canvas.getBoundingClientRect();
   if (!width || !height) return;
   const scale = window.devicePixelRatio || 1;
@@ -972,7 +1475,7 @@ function drawDial({canvas, position, spot, range}) {
   ctx.scale(scale, scale);
   const compact = width < 440;
   const x = width / 2, y = height * 0.72;
-  const radius = Math.max(12, Math.min(width * 0.35, y - (compact ? 34 : 43)));
+  const radius = Math.max(12, Math.min(width * 0.35, y - (compact ? 44 : 48)));
   const [low, high] = range;
   const [put, call] = position.legs;
   const angle = price => Math.PI + Math.PI * Math.max(0, Math.min(1, (price - low) / (high - low)));
@@ -997,99 +1500,251 @@ function drawDial({canvas, position, spot, range}) {
     arc(Math.PI * (1 + i / 180), Math.PI * (1 + Math.min(i + 1.45, 180) / 180), radius,
       colorAt(low + (i + 0.5) / 180 * (high - low)), arcWidth);
   }
-  arc(Math.PI, 2 * Math.PI, radius - arcWidth - 8, "#233449", 1);
-  for (const leg of position.legs) {
-    line(angle(leg.strike), radius - arcWidth / 2 - 7, radius + arcWidth / 2 + 5, "#ffb9c3", 2);
-  }
-
-  const placed = [];
-  const fontSize = compact ? 9 : 11;
+  const fontSize = compact ? 8 : 11;
   ctx.font = '600 ' + fontSize + 'px Consolas, monospace';
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
-  const points = position.legs.flatMap(leg => leg.landmarks.map(marker => ({...marker, right: leg.right})))
-    .sort((a, b) => a.spot - b.spot);
-  for (const marker of points) {
-    const a = angle(marker.spot);
-    const color = marker.right === "P" ? "#8cc5ff" : "#cbb1ff";
-    line(a, radius + arcWidth / 2 + 2, radius + arcWidth / 2 + 9, color, 1.5);
-    const label = marker.delta.toFixed(2);
-    const labelWidth = ctx.measureText(label).width + 4;
-    for (const lane of [0, 1, 2, 3]) {
-      const [lx, ly] = xy(a, radius + arcWidth / 2 + 16 + lane * 11);
-      if (ly < fontSize / 2 || lx < labelWidth / 2 || lx > width - labelWidth / 2 ||
-          placed.some(([px, py]) => Math.abs(px - lx) < labelWidth && Math.abs(py - ly) < fontSize + 1)) continue;
-      if (lane) line(a, radius + arcWidth / 2 + 9, radius + arcWidth / 2 + 11 + lane * 11, "#56708d", 0.8);
-      ctx.fillStyle = color;
-      ctx.fillText(label, lx, ly);
-      placed.push([lx, ly]);
-      break;
+  const deltaRadius = radius * 0.68;
+  if (numeric(spot) && spot > 0) {
+    const a = angle(spot);
+    const start = xy(a, deltaRadius + 2);
+    const tip = xy(a, radius - arcWidth / 2 + 1);
+    const halfWidth = Math.max(3, radius * .035);
+    const dx = Math.sin(a) * halfWidth;
+    const dy = -Math.cos(a) * halfWidth;
+    const shading = ctx.createLinearGradient(...start, ...tip);
+    shading.addColorStop(0, "rgba(121, 186, 255, 0.12)");
+    shading.addColorStop(1, "rgba(156, 219, 255, 0.9)");
+    ctx.beginPath();
+    ctx.moveTo(start[0] + dx, start[1] + dy);
+    ctx.lineTo(...tip);
+    ctx.lineTo(start[0] - dx, start[1] - dy);
+    ctx.closePath();
+    ctx.fillStyle = shading;
+    ctx.fill();
+  }
+  const deltaAngle = delta => 1.5 * Math.PI + (delta / deltaLimit) * Math.PI / 2;
+  arc(Math.PI, 2 * Math.PI, deltaRadius, "#486078", 1);
+  const tickLimit = Math.round(deltaLimit * 20);
+  const majorSpacing = Math.PI * deltaRadius / tickLimit;
+  const labelWidth = ctx.measureText(signed(deltaLimit, 2)).width;
+  const labelInterval = 2 * Math.max(1, Math.ceil((labelWidth + 2) / (2 * majorSpacing)));
+  const stagger = majorSpacing * (labelInterval / 2) < labelWidth + 2;
+  const deltaLabels = [];
+  for (let tick = -tickLimit; tick <= tickLimit; tick++) {
+    const delta = tick / 20;
+    const a = deltaAngle(delta);
+    const major = tick % 2 === 0;
+    line(a, deltaRadius - (major ? 6 : 3), deltaRadius,
+      major ? "#a4bbd1" : "#627a92", major ? 1.25 : 1);
+    const endpoint = Math.abs(tick) === tickLimit;
+    if (!endpoint && (tick % labelInterval !== 0 || tickLimit - Math.abs(tick) < labelInterval / 2)) continue;
+    const innerLabel = stagger && Math.abs(tick / labelInterval) % 2 === 1;
+    const [lx, ly] = xy(a, deltaRadius + (endpoint ? 0 : innerLabel ? -14 : 10));
+    deltaLabels.push([delta === 0 ? "0.0" : signed(delta, 2), lx, ly + (endpoint ? 8 : 0)]);
+  }
+  if (numeric(position.comboDelta)) {
+    const a = deltaAngle(position.comboDelta);
+    ctx.beginPath();
+    ctx.moveTo(...xy(a - Math.PI / 2, compact ? 4 : 6));
+    ctx.lineTo(...xy(a, deltaRadius - 3));
+    ctx.lineTo(...xy(a + Math.PI / 2, compact ? 4 : 6));
+    ctx.closePath();
+    ctx.fillStyle = "#edf5ff";
+    ctx.fill();
+  }
+  for (const [leg, length, color] of [[put, 0.82, "#ffac55"], [call, 0.65, "#ff853b"]]) {
+    if (!numeric(leg.delta)) continue;
+    const a = deltaAngle(leg.delta);
+    line(a, 4, deltaRadius * length, color, compact ? 1.5 : 2);
+    ctx.beginPath();
+    ctx.arc(...xy(a, deltaRadius * length), compact ? 2 : 3, 0, 2 * Math.PI);
+    ctx.fillStyle = color;
+    ctx.fill();
+  }
+  ctx.beginPath(); ctx.arc(x, y, 5, 0, 2 * Math.PI);
+  ctx.fillStyle = "#162437"; ctx.fill(); ctx.strokeStyle = "#d5e6fb"; ctx.lineWidth = 2; ctx.stroke();
+  ctx.fillStyle = "#b1c3d8";
+  for (const label of deltaLabels) ctx.fillText(...label);
+  ctx.font = '700 ' + (compact ? 10 : 12) + 'px Consolas, monospace';
+  const outerLabels = [];
+  function labelOuterTick(a, tickRadius, text, color) {
+    const [tickX, tickY] = xy(a, tickRadius);
+    const halfWidth = ctx.measureText(text).width / 2 + 4;
+    const labelX = Math.max(halfWidth, Math.min(width - halfWidth, tickX));
+    let labelY = tickY - 10;
+    while (outerLabels.some(label => Math.abs(label.x - labelX) < label.halfWidth + halfWidth &&
+                                     Math.abs(label.y - labelY) < 15)) {
+      labelY -= 15;
     }
+    if (labelY < 8) labelY = tickY + 13;
+    outerLabels.push({x: labelX, y: labelY, halfWidth});
+    ctx.fillStyle = "#101823";
+    ctx.fillRect(labelX - halfWidth, labelY - 7, halfWidth * 2, 14);
+    ctx.fillStyle = color;
+    ctx.fillText(text, labelX, labelY);
+  }
+  for (const leg of position.legs) {
+    const a = angle(leg.strike);
+    const color = leg.right === "P" ? "#8cc5ff" : "#cbb1ff";
+    const tickRadius = radius + arcWidth / 2 + 5;
+    line(a, radius - arcWidth / 2 - 7, tickRadius, color, 2);
+    labelOuterTick(a, tickRadius, strikePrice(leg.strike), color);
   }
   if (numeric(spot) && spot > 0) {
     const a = angle(spot);
-    const [tx, ty] = xy(a, radius - 7);
-    const [ax, ay] = xy(a - Math.PI / 2, 6);
-    const [bx, by] = xy(a + Math.PI / 2, 6);
-    ctx.beginPath(); ctx.moveTo(ax, ay); ctx.lineTo(tx, ty); ctx.lineTo(bx, by); ctx.closePath();
-    ctx.fillStyle = "#edf5ff"; ctx.fill();
-    ctx.beginPath(); ctx.arc(x, y, 7, 0, 2 * Math.PI);
-    ctx.fillStyle = "#162437"; ctx.fill(); ctx.strokeStyle = "#d5e6fb"; ctx.lineWidth = 2; ctx.stroke();
+    const tickRadius = radius + arcWidth / 2 + 7;
+    const color = "#9cdbff";
+    line(a, radius - arcWidth / 2 + 1, tickRadius, "#142033", 6);
+    line(a, radius - arcWidth / 2 + 1, tickRadius, color, 2);
+    labelOuterTick(a, tickRadius, "Spot", color);
+  }
+  for (const [index, bound] of (position.ivMove || []).entries()) {
+    if (!numeric(bound)) continue;
+    const a = angle(bound);
+    const tickRadius = radius + arcWidth / 2 + 9;
+    const color = "#75ebd5";
+    line(a, radius - arcWidth / 2, tickRadius, "#142033", 5);
+    line(a, radius - arcWidth / 2, tickRadius, color, 2);
+    labelOuterTick(a, tickRadius, "IV " + percent(position.legs[index].iv), color);
   }
   ctx.fillStyle = "#9cacc1"; ctx.textBaseline = "top";
-  ctx.fillText(num(low), x - radius, y + 11);
-  ctx.fillText(num(high), x + radius, y + 11);
+  const priceLabelOffset = radius + 22;
+  ctx.fillText(num(low), x - priceLabelOffset, y + 9);
+  ctx.fillText(num(high), x + priceLabelOffset, y + 9);
 }
 
-async function load(startRefresh = false, ruleset) {
-  clearTimeout(timer);
-  const selector = $("ruleset");
-  $("refresh").disabled = true;
-  selector.disabled = true;
+function setPortfolioBusy(busy) {
+  $("refresh").disabled = busy;
+  for (const control of $("review").querySelectorAll("[data-ruleset], [data-reload]")) control.disabled = busy;
+}
+
+async function load(action, ruleset, waitForUpdate = false) {
+  if (loadingPortfolio) return;
+  premiumWatch?.abort();
+  loadingPortfolio = true;
+  setPortfolioBusy(true);
+  let next;
   try {
-    const response = await fetch("/api/portfolio", startRefresh ?
+    const url = waitForUpdate ? "/api/portfolio?after=" + revision : "/api/portfolio";
+    const response = await fetch(url, action ?
       {method: "POST", headers: {"X-Dashboard-Refresh": "1", "Content-Type": "application/json"},
-       body: JSON.stringify({ruleset})} : {});
+       body: JSON.stringify({ruleset, action})} : {});
     const state = await response.json();
     if (!response.ok) throw new Error(state.error || "Portfolio request failed.");
-    selector.replaceChildren(...state.rulesets.map(item => new Option(
-      item.name === item.file ? item.file : item.name + " · " + item.file, item.key
-    )));
-    selector.value = state.rulesets.some(item => item.key === state.ruleset) ? state.ruleset : state.defaultRuleset;
-    const feed = $("feed"), notice = $("notice");
+    rulesetCatalog = state.rulesets;
+    defaultRuleset = state.defaultRuleset;
+    const feed = $("feed");
     feed.textContent = state.demo ? "Demo data" : "IBKR · " + marketTypes[state.marketDataType];
     feed.dataset.status = state.status;
-    notice.hidden = state.status === "ready";
-    notice.classList.toggle("error", state.status === "error");
-    notice.textContent = state.message + (state.status === "error" && state.snapshot ? " Showing the last snapshot." : "");
-    if (state.snapshot && renderedAt !== state.updatedAt) {
+    showPortfolioStatus(state);
+    if (state.status === "ready" && state.snapshot) {
+      const key = state.snapshotRulesetKey;
       levels = state.deltaLevels;
-      snapshot = state.snapshot;
+      const groups = new Map(state.snapshot.reviews.map(group => [groupKey(group), group]));
+      resultsByRuleset.set(key, {groups, updatedAt: state.updatedAt, cached: state.cached});
+      if (!snapshot || !state.cached) {
+        snapshot = state.snapshot;
+        rosterRuleset = key;
+      }
+      for (const group of snapshot.reviews) {
+        const groupId = groupKey(group);
+        if (!positionRules.has(groupId)) positionRules.set(groupId, key);
+      }
+      if (pendingSelection?.ruleset === key) {
+        if (groups.has(pendingSelection.key)) {
+          positionRules.set(pendingSelection.key, key);
+        } else {
+          $("notice").hidden = false;
+          $("notice").classList.add("warning");
+          $("notice").textContent += " The selected ruleset did not return a review for this strangle.";
+        }
+        pendingSelection = undefined;
+      }
       renderedAt = state.updatedAt;
-      $("as-of").textContent = "Snapshot " + new Date(state.updatedAt).toLocaleString() +
-        " · " + state.snapshotRuleset;
-      showPortfolio();
+      showPortfolio(snapshot);
+    } else if (!snapshot && state.positionsPreview && revision !== state.revision) {
+      showPortfolio({positions: state.positionsPreview}, true);
     }
+    revision = state.revision;
     if (state.status === "idle") {
-      await load(true, selector.value);
+      next = () => load("select", defaultRuleset);
     } else if (state.status === "loading") {
-      timer = setTimeout(load, 850);
+      next = () => load(undefined, undefined, true);
+    } else if (state.status === "ready" && refreshQueue.length) {
+      next = () => load("refresh", refreshQueue.shift());
     } else {
-      $("refresh").disabled = false;
-      selector.disabled = false;
+      pendingSelection = undefined;
+      refreshQueue.length = 0;
+      if (state.status === "error" && snapshot) renderReview();
+      if (state.retryingPremiums && !$("positions-workspace").hidden) watchPremiums();
     }
   } catch (error) {
     $("notice").hidden = false;
+    $("notice").classList.remove("warning");
     $("notice").classList.add("error");
     $("notice").textContent = error.message || "Could not reach the portfolio service. Refresh to retry.";
-    $("refresh").disabled = false;
-    selector.disabled = !selector.options.length;
+    pendingSelection = undefined;
+    refreshQueue.length = 0;
+    renderReview();
+  } finally {
+    loadingPortfolio = false;
+    setPortfolioBusy(Boolean(next));
+    if (next && !$("positions-workspace").hidden) next();
   }
 }
 
-$("group").addEventListener("change", renderReview);
-$("refresh").addEventListener("click", () => load(true, $("ruleset").value || undefined));
-$("ruleset").addEventListener("change", event => load(true, event.target.value));
+function showPortfolioStatus(state) {
+  const notice = $("notice");
+  const warnings = state.premiumWarnings || [];
+  notice.hidden = state.status === "ready" && !warnings.length;
+  notice.classList.toggle("error", state.status === "error");
+  notice.classList.toggle("warning", warnings.length > 0);
+  notice.textContent = [state.message, ...warnings,
+    state.retryingPremiums ? "Retrying quotes in the background." :
+    state.status === "error" && state.snapshot ? "Showing the last snapshot." : ""
+  ].filter(Boolean).join(" ");
+}
+
+async function watchPremiums() {
+  const watcher = new AbortController();
+  premiumWatch = watcher;
+  try {
+    while (!watcher.signal.aborted && !$("positions-workspace").hidden) {
+      const response = await fetch("/api/portfolio?after=" + revision, {signal: watcher.signal});
+      if (!response.ok) break;
+      const state = await response.json();
+      if (watcher.signal.aborted) return;
+      if (state.status !== "ready" || state.updatedAt !== renderedAt) {
+        await load();
+        return;
+      }
+      revision = state.revision;
+      showPortfolioStatus(state);
+      if (!state.retryingPremiums) return;
+    }
+  } catch (error) {
+    if (!watcher.signal.aborted) console.warn("Could not check the premium retry", error);
+  } finally {
+    if (premiumWatch === watcher) premiumWatch = undefined;
+  }
+}
+
+$("refresh").addEventListener("click", () => {
+  refreshQueue.push(...new Set(blocks.map(block => block.ruleset)));
+  load("refresh", refreshQueue.shift() || defaultRuleset);
+});
+$("review").addEventListener("change", event => {
+  if (!event.target.matches("[data-ruleset]")) return;
+  const block = blocks[Number(event.target.closest(".strangle-block").dataset.position)];
+  pendingSelection = {key: block.key, ruleset: event.target.value};
+  load("select", event.target.value);
+});
+$("review").addEventListener("click", event => {
+  if (!event.target.matches("[data-reload]")) return;
+  const block = blocks[Number(event.target.closest(".strangle-block").dataset.position)];
+  load("reload", block.ruleset);
+});
 window.addEventListener("resize", redraw);
 
 const workspaceViews = ["positions", "backtest"];
@@ -1105,8 +1760,9 @@ function showWorkspace(view) {
   if (view === "backtest" && !$("backtest-frame").hasAttribute("src")) {
     $("backtest-frame").src = "/backtest";
   }
+  if (view === "backtest") premiumWatch?.abort();
   if (view === "positions") {
-    if (!portfolioStarted) {
+    if (!portfolioStarted || $("refresh").disabled || $("notice").classList.contains("warning")) {
       portfolioStarted = true;
       load();
     } else {
@@ -1159,9 +1815,50 @@ window.addEventListener("message", async event => {
 
 
 BACKTEST_INTEGRATION = r"""
-<style>
+<style>""" + PANOPTICON_THEME + r"""
+  :root, body { color: var(--text); background: var(--bg); }
+  body { max-width: none; padding: 4px 2px 16px; }
+  h1 { font-size: clamp(24px, 3vw, 36px); letter-spacing: -.035em; line-height: 1.12; }
+  h2 { font-size: 19px; }
+  p, .muted { color: var(--muted); }
+  .bar, .panel {
+    background: var(--panel); border: 1px solid var(--line); border-top-color: #476480;
+    border-radius: 11px; padding: clamp(10px, 1.5vw, 16px);
+  }
+  input, button, .service-source select {
+    font: inherit; color: var(--text); background: #1b2a3c; border: 1px solid #3b5068;
+    border-radius: 8px; padding: 8px 13px;
+  }
+  input { background: var(--inset); min-width: 0; max-width: 100%; }
+  input::placeholder { color: var(--dim); }
+  input::file-selector-button { font: inherit; color: var(--text); background: #1b2a3c; border: 1px solid #3b5068; border-radius: 5px; margin-right: 8px; }
+  button { font-weight: 600; }
+  button:hover:not(:disabled), .service-source select:hover { border-color: var(--blue); }
+  :focus-visible, .rule-info:focus { outline: 2px solid var(--blue); outline-offset: 3px; }
+  .field, .stat span, details > summary { color: var(--muted); }
+  details > summary { cursor: pointer; font-weight: 600; }
+  .stat strong, td { font-family: var(--mono); }
+  .tabs { border-color: var(--line); padding-block: 4px; }
+  .tab, .chart-tools button { color: var(--muted); background: var(--inset); border: 1px solid var(--line); border-radius: 8px; }
+  .tab.active, .chart-tools button:hover, .chart-tools button.active {
+    color: var(--text); background: #1b2a3c; border-color: #52779c;
+  }
+  #trades-chart, #price-chart { height: clamp(440px, 65vh, 560px); }
+  .chart-tools { flex-wrap: wrap; }
+  .rule-group { color: var(--text); background: var(--inset); border-color: var(--line); }
+  .rule-field small, .rule-info { color: var(--muted); }
+  .rule-info { border-color: #3b5068; }
+  th, td { border-color: #233143; }
+  th { background: #1b2a3c; color: var(--muted); }
+  #status { color: #ffdc73; }
+  .error, #status.error { color: #ffb4bc; }
+  .js-plotly-plot .plotly .modebar-btn path { fill: #9cacc1; }
+  .js-plotly-plot .plotly .modebar-btn.active path,
+  .js-plotly-plot .plotly .modebar-btn:hover path { fill: #79baff; }
+  .js-plotly-plot .plotly .rangeslider-grabber-min,
+  .js-plotly-plot .plotly .rangeslider-grabber-max { fill: #9cacc1; }
   .service-source { margin-bottom: 0; }
-  .service-source select { font: inherit; max-width: min(100%, 340px); padding: 8px; border: 1px solid #bdc8d2; border-radius: 6px; }
+  .service-source select { max-width: min(100%, 340px); }
   .service-source .field { min-width: 0; max-width: 100%; }
   .service-source .rules-file-field { width: min(340px, 100%); }
   #service-ticker { width: 10ch; }
@@ -1174,13 +1871,24 @@ BACKTEST_INTEGRATION = r"""
   [hidden] { display: none !important; }
   #rate-all:disabled, #run:disabled { opacity: .65; cursor: wait; }
   #comparison-body .unrated { text-align: left; }
-  @media (max-width: 560px) { body { padding: 13px; } }
+  @media (max-width: 560px) {
+    .controls > .field { max-width: 100%; }
+    .rule-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr)); }
+  }
 </style>
 <template id="service-controls">
   <section class="bar controls service-source" aria-label="Backtest data">
-    <label class="field">Daily history from data<select id="service-history"><option value="">Use uploaded CSV</option></select></label>
+    <label class="field">Ticker data CSV<select id="service-history">
+      <option value="">Select a CSV from data/</option>
+      <option value="@local" hidden disabled></option>
+      <option value="@browse">Choose a local CSV…</option>
+    </select></label>
     <label class="field">Ticker<input id="service-ticker" type="text" placeholder="e.g. MPWR" autocomplete="off"></label>
-    <label class="field rules-file-field">Ruleset from data<select id="service-rules"><option value="">Use uploaded JSON</option></select></label>
+    <label class="field rules-file-field">Ruleset JSON<select id="service-rules">
+      <option value="">Select a ruleset from data/</option>
+      <option value="@local" hidden disabled></option>
+      <option value="@browse">Choose a local JSON…</option>
+    </select></label>
     <label class="field">Cost per fill<input id="fill-cost" type="number" value="100" min="0" step="any"></label>
     <button id="rate-all" type="button" disabled>Rate all data rulesets</button>
   </section>
@@ -1204,11 +1912,14 @@ BACKTEST_INTEGRATION = r"""
   const controls = document.querySelector(".controls");
   controls.before($("service-controls").content.cloneNode(true));
   controls.after($("service-ratings").content.cloneNode(true));
+  $("file").closest("label").hidden = true;
+  $("load-rules").hidden = true;
   const resultViews = [document.querySelector("nav.tabs"), $("chart-view"), $("table-view")];
   for (const view of resultViews) view.hidden = true;
   $("status").setAttribute("role", "status");
   $("status").setAttribute("aria-live", "polite");
   const historySelect = $("service-history"), rulesSelect = $("service-rules"), tickerInput = $("service-ticker");
+  let historyKey = "", rulesKey = "";
   const dashboardOrigin = new URL(location.href).origin;
   let catalog = {histories: [], rulesets: []}, loading = false;
   const requests = new Map();
@@ -1244,20 +1955,80 @@ BACKTEST_INTEGRATION = r"""
     $("status").classList.toggle("error", error);
   }
 
+  function renderThemedBacktest(result) {
+    const theme = getComputedStyle(document.documentElement);
+    const color = name => theme.getPropertyValue("--" + name).trim();
+    const chartColors = {
+      "#175cd3": color("blue"), "#2e90fa": color("blue"), "#7a5af8": color("purple"),
+      "#12a150": color("green"), "#d92d20": color("red"), "#101828": color("red"),
+      "#f79009": color("amber"), "#fdb022": "#ffdc73", "#c5cbd2": color("muted"),
+    };
+    const paintLine = line => ({...line, color: chartColors[line.color] || line.color});
+    function styleTrace(trace) {
+      const styled = {...trace};
+      if (trace.line) styled.line = paintLine(trace.line);
+      if (trace.marker) styled.marker = {...trace.marker,
+        color: chartColors[trace.marker.color] || trace.marker.color,
+        line: {...trace.marker.line, color: color("inset")},
+      };
+      for (const direction of ["increasing", "decreasing"]) {
+        if (trace[direction]?.line) styled[direction] = {...trace[direction], line: paintLine(trace[direction].line)};
+      }
+      return styled;
+    }
+    function styleAxis(axis) {
+      const styled = {...axis, color: color("muted"), gridcolor: color("line"),
+        linecolor: color("line"), zerolinecolor: color("dim")};
+      if (axis.rangeslider) styled.rangeslider = {...axis.rangeslider,
+        bgcolor: color("inset"), bordercolor: color("line")};
+      return styled;
+    }
+    const newPlot = Plotly.newPlot;
+    Plotly.newPlot = (target, traces, layout, config) => newPlot.call(Plotly,
+      target, traces.map(styleTrace), {
+        ...layout,
+        paper_bgcolor: color("panel"), plot_bgcolor: color("inset"),
+        font: {family: '"Segoe UI", Arial, sans-serif', color: color("text")},
+        xaxis: styleAxis(layout.xaxis), yaxis: styleAxis(layout.yaxis),
+        hoverlabel: {bgcolor: color("panel"), bordercolor: color("line"), font: {color: color("text")}},
+      }, config);
+    try {
+      render(result);
+    } finally {
+      Plotly.newPlot = newPlot;
+    }
+  }
+
   function guessTicker(filename) {
     const file = filename.split("/").at(-1).replace(/\.csv$/i, "");
     tickerInput.value = file.replace(/[_-](?:\d+[dmw]|daily)(?:[_-].*)?$/i, "").toUpperCase();
   }
 
   historySelect.addEventListener("change", () => {
-    if (!historySelect.value) return;
+    if (historySelect.value === "@browse") {
+      historySelect.value = historyKey;
+      $("file").click();
+      return;
+    }
+    historyKey = historySelect.value;
     $("file").value = "";
-    guessTicker(historySelect.value);
+    historySelect.querySelector('option[value="@local"]').hidden = true;
+    if (historyKey) guessTicker(historyKey);
   });
+
+  function showLocalFile(select, file) {
+    const option = select.querySelector('option[value="@local"]');
+    option.textContent = file.name;
+    option.hidden = false;
+    select.value = "@local";
+  }
+
   $("file").addEventListener("change", () => {
-    if (!$("file").files[0]) return;
-    historySelect.value = "";
-    guessTicker($("file").files[0].name);
+    const file = $("file").files[0];
+    if (!file) return;
+    historyKey = "@local";
+    showLocalFile(historySelect, file);
+    guessTicker(file.name);
   });
 
   async function loadRules(key) {
@@ -1266,13 +2037,21 @@ BACKTEST_INTEGRATION = r"""
   }
   rulesSelect.addEventListener("change", async () => {
     if (loading) return;
-    if (!rulesSelect.value) {
+    if (rulesSelect.value === "@browse") {
+      rulesSelect.value = rulesKey;
       $("rules-file").click();
       return;
     }
+    if (!rulesSelect.value) {
+      rulesSelect.value = rulesKey;
+      return;
+    }
+    rulesKey = rulesSelect.value;
+    $("rules-file").value = "";
+    rulesSelect.querySelector('option[value="@local"]').hidden = true;
     setBusy(true);
     try {
-      await loadRules(rulesSelect.value);
+      await loadRules(rulesKey);
       status("Ruleset loaded. Run the backtest to update the results.");
     } catch (error) {
       RULESET = null;
@@ -1285,11 +2064,14 @@ BACKTEST_INTEGRATION = r"""
   });
   const loadUploadedRules = $("rules-file").onchange;
   $("rules-file").onchange = async () => {
-    if (!$("rules-file").files[0]) return;
-    rulesSelect.value = "";
+    const file = $("rules-file").files[0];
+    if (!file) return;
+    rulesKey = "@local";
+    showLocalFile(rulesSelect, file);
     setBusy(true);
     try {
       await loadUploadedRules();
+      if (RULESET) status("Ruleset loaded. Run the backtest to update the results.");
     } finally {
       setBusy(false);
     }
@@ -1297,15 +2079,15 @@ BACKTEST_INTEGRATION = r"""
 
   async function selectedHistory() {
     const file = $("file").files[0];
-    const filename = historySelect.value || file?.name;
-    if (!filename) throw new Error("Choose daily history from data or upload a daily OHLC CSV.");
+    const filename = historyKey === "@local" ? file?.name : historyKey;
+    if (!filename) throw new Error("Select a daily OHLC file under Ticker data CSV.");
     if (!tickerInput.value.trim()) guessTicker(filename);
     const ticker = tickerInput.value.trim().toUpperCase();
     const step = $("step").valueAsNumber, rate = $("rate").valueAsNumber, cost = $("fill-cost").valueAsNumber;
     if (!Number.isFinite(step) || step <= 0) throw new Error("Enter a positive strike increment.");
     if (!Number.isFinite(rate)) throw new Error("Enter a valid risk-free rate.");
     if (!Number.isFinite(cost) || cost < 0) throw new Error("Enter a nonnegative cost per fill.");
-    const text = historySelect.value ? await getData("history", historySelect.value) : await file.text();
+    const text = historyKey === "@local" ? await file.text() : await getData("history", historyKey);
     const bars = parseCsv(text.replace(/^\uFEFF/, ""));
     if (bars.length < 2 || bars.some(bar => {
       if (!/^\d{4}-\d{2}-\d{2}$/.test(bar.day)) return true;
@@ -1411,19 +2193,20 @@ BACKTEST_INTEGRATION = r"""
       updateRulesFromEditor();
       const input = await selectedHistory();
       const result = runWithRules(input, RULESET);
-      const label = (rulesSelect.value || RULESET.name || "Uploaded ruleset") + (RULESET_EDITED ? " (edited)" : "");
+      const label = (rulesKey === "@local" ? $("rules-file").files[0]?.name : rulesKey) ||
+        RULESET.name || "Loaded ruleset";
       let rating;
       try {
         rating = rateResult(result, RULESET.parameters, input.rate, input.cost);
       } catch (error) {
         rating = {error: error.message};
       }
-      showSelectedRating(input, label, rating);
+      showSelectedRating(input, label + (RULESET_EDITED ? " (edited)" : ""), rating);
       if (typeof Plotly === "undefined") {
         status("Rating complete. The charts and trade table require Plotly, which did not load.", true);
       } else {
         for (const view of resultViews) view.hidden = false;
-        render(result);
+        renderThemedBacktest(result);
         status("Backtest complete for " + input.ticker + ".");
       }
     } catch (error) {
@@ -1464,12 +2247,15 @@ BACKTEST_INTEGRATION = r"""
   setBusy(true);
   getData("catalog").then(async files => {
     catalog = files;
-    for (const key of catalog.histories) historySelect.add(new Option(key, key));
+    const browseHistory = historySelect.querySelector('option[value="@browse"]');
+    const browseRules = rulesSelect.querySelector('option[value="@browse"]');
+    for (const key of catalog.histories) historySelect.add(new Option(key, key), browseHistory);
     for (const item of catalog.rulesets) {
-      rulesSelect.add(new Option(item.label === item.key ? item.key : item.label + " · " + item.key, item.key));
+      rulesSelect.add(new Option(item.label === item.key ? item.key : item.label + " · " + item.key, item.key), browseRules);
     }
     const initial = catalog.rulesets.find(item => item.key === "short_strangle_rules.json") || catalog.rulesets[0];
     if (initial) {
+      rulesKey = initial.key;
       rulesSelect.value = initial.key;
       await loadRules(initial.key);
       status("Choose a daily CSV to backtest or rate the rulesets.");
