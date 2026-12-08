@@ -411,8 +411,8 @@ Open [Positions](http://127.0.0.1:8088/) or go directly to
 
 #### Positions
 
-- Opening or reloading **Positions** in a new page clears cached ruleset
-  snapshots and requests current positions and quotes from IBKR.
+- Opening or reloading **Positions** in a new page requests current positions
+  and quotes from IBKR using the startup ruleset.
   **Refresh positions** updates the rulesets in use. On the first refresh,
   **IBKR positions** appears as soon as the open positions arrive. Each short
   strangle gets its own block with current and proposed cards, a ruleset
@@ -424,8 +424,8 @@ Open [Positions](http://127.0.0.1:8088/) or go directly to
 - Each **Ruleset** selector lists valid strategy JSON files under `data/`,
   including subfolders. It changes the proposed trade for that block using
   the same decision and strike-selection logic as `short_strangle_spot_check.py`.
-  Ruleset snapshots are reused for 15 minutes. **Reload** clears all cached
-  rulesets and fetches that block’s ruleset again.
+  Ruleset snapshots are cached for 15 minutes per combo and ruleset.
+  **Reload** fetches fresh data for the selected ruleset in that combo.
 - **Combo Premium** shows net extrinsic premium in the contract currency.
   It uses the same per-leg calculation as `ibkr_option_greeks.py` and subtracts
   the extrinsic premium of matching long wings from the short pair’s total.

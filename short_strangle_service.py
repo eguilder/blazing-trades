@@ -3,6 +3,7 @@
 
 import argparse
 import asyncio
+import json
 import logging
 import math
 import os
@@ -535,6 +536,14 @@ def position_details(legs, spot, rate, shares, changes, wings=()):
     }
 
 
+def combo_key(account, symbol, currency, legs):
+    contracts = [
+        [getattr(leg.contract, "conId", 0), leg.right, check.parse_expiry(leg.expiry).isoformat(), leg.strike]
+        for leg in (legs["P"], legs["C"])
+    ]
+    return json.dumps([account, symbol, currency, *contracts], separators=(",", ":"))
+
+
 def review_details(account, symbol, legs, review, rate):
     updated = dict(legs)
     cash_flows = []
@@ -568,6 +577,7 @@ def review_details(account, symbol, legs, review, rate):
         for leg in proposed["legs"]:
             leg["change"] = leg["change"] or "Keep"
     return {
+        "comboKey": combo_key(account, symbol, currency, legs),
         "account": account,
         "symbol": symbol,
         "currency": currency,
@@ -647,7 +657,7 @@ def match_wings(pairs, long_options):
     return wings
 
 
-def collect_live(ib, args, progress, publish_positions, *, refresh_positions=False):
+def collect_live(ib, args, progress, publish_positions, *, refresh_positions=False, target_combo=None):
     if refresh_positions:
         progress("Requesting current positions from IBKR")
         broker_positions = ib.reqPositions()
@@ -661,9 +671,10 @@ def collect_live(ib, args, progress, publish_positions, *, refresh_positions=Fal
     ]
     if args.account and args.account not in ib.managedAccounts():
         raise ValueError("The selected account is unavailable on this IBKR connection.")
-    rows = [portfolio_row(position) for position in positions]
-    LOGGER.debug("Received %d open positions", len(rows))
-    publish_positions(rows)
+    rows = [portfolio_row(position) for position in positions] if target_combo is None else []
+    LOGGER.debug("Received %d open positions", len(positions))
+    if target_combo is None:
+        publish_positions(rows)
     cache = {}
     stock = defaultdict(list)
     option_groups = defaultdict(list)
@@ -692,8 +703,11 @@ def collect_live(ib, args, progress, publish_positions, *, refresh_positions=Fal
         account, _, currency, _, _ = key
         pairs = list(option_pairs(options))
         wings_by_pair = match_wings(pairs, long_options.get(key, ()))
-        unpaired += len(options) - 2 * len(pairs)
+        if target_combo is None:
+            unpaired += len(options) - 2 * len(pairs)
         for index, (symbol, expiry, legs) in enumerate(pairs):
+            if target_combo is not None and combo_key(account, symbol, currency, legs) != target_combo:
+                continue
             progress(f"Reviewing {symbol} · {expiry}")
             try:
                 group_args = argparse.Namespace(**vars(args))
@@ -838,6 +852,7 @@ def create_app(args):
     _, default_ruleset = available_rulesets(startup)
     state = {"status": "idle", "message": "", "snapshot": None, "updatedAt": None,
              "ruleset": default_ruleset, "snapshotRuleset": None, "snapshotRulesetKey": None,
+             "comboKey": None,
              "revision": 0, "positionsPreview": None,
              "premiumWarnings": [], "retryingPremiums": False, "cached": False}
     catalog = {}
@@ -861,7 +876,7 @@ def create_app(args):
         with lock:
             update_state(positionsPreview=rows)
 
-    def live_snapshot(config):
+    def live_snapshot(config, target_combo):
         nonlocal ib
         if ib is None:
             ib = check.IB()
@@ -876,7 +891,8 @@ def create_app(args):
                 ib.connect(config.host, config.port, clientId=config.client_id, timeout=8, readonly=True)
                 ib.reqMarketDataType(config.market_data_type)
             try:
-                snapshot = collect_live(ib, config, progress, publish_positions, refresh_positions=reusing_session)
+                snapshot = collect_live(ib, config, progress, publish_positions,
+                                        refresh_positions=reusing_session, target_combo=target_combo)
                 if not ib.isConnected():
                     raise ConnectionError("IBKR disconnected during the refresh.")
                 return snapshot
@@ -885,8 +901,9 @@ def create_app(args):
                     raise
                 progress("IBKR connection dropped · retrying refresh")
 
-    def refresh(key, path, filename):
+    def refresh(key, path, filename, target_combo):
         started = time.monotonic()
+        cache_key = (target_combo, key)
         try:
             progress(f"Loading ruleset {filename}")
             try:
@@ -896,15 +913,32 @@ def create_app(args):
                 with lock:
                     update_state(status="error", message=f"Could not load ruleset {filename}.")
                 return
-            snapshot, reviewed = (collect_demo(config), []) if config.demo else live_snapshot(config)
+            if config.demo:
+                snapshot, reviewed = collect_demo(config), []
+                if target_combo is not None:
+                    snapshot["positions"] = []
+                    snapshot["reviews"] = [group for group in snapshot["reviews"] if group["comboKey"] == target_combo]
+            else:
+                snapshot, reviewed = live_snapshot(config, target_combo)
             missing = missing_premiums(reviewed)
             data = dict(status="ready", message="", snapshot=snapshot, snapshotRuleset=filename,
                         snapshotRulesetKey=key,
                         updatedAt=datetime.now(timezone.utc).isoformat(), positionsPreview=None,
                         premiumWarnings=premium_warnings(missing), retryingPremiums=bool(missing))
-            entry = (time.monotonic() + RULESET_CACHE_TTL, data)
+            expires_at = time.monotonic() + RULESET_CACHE_TTL
+            entries = {cache_key: (expires_at, data)}
+            if target_combo is None:
+                # Seed each combo from the roster while giving it its own cache entry.
+                for index, group in enumerate(snapshot["reviews"]):
+                    panel_missing = missing_premiums(reviewed[index:index + 1])
+                    panel_data = {**data, "snapshot": {"positions": [], "reviews": [group],
+                                                       "warnings": [], "unpaired": 0},
+                                  "premiumWarnings": premium_warnings(panel_missing),
+                                  "retryingPremiums": bool(panel_missing)}
+                    entries[(group["comboKey"], key)] = (expires_at, panel_data)
             with lock:
-                snapshots[key] = entry
+                if target_combo is None or snapshot["reviews"]:
+                    snapshots.update(entries)
                 update_state(**data, cached=False)
             LOGGER.debug("Refresh finished in %.1fs with %d reviews and %d warnings",
                          time.monotonic() - started, len(snapshot["reviews"]), len(snapshot["warnings"]))
@@ -923,24 +957,42 @@ def create_app(args):
         if missing:
             def active():
                 with lock:
-                    return not stopping.is_set() and state["status"] == "ready" and snapshots.get(key) is entry
+                    return not stopping.is_set() and any(
+                        snapshots.get(scope) is entry for scope, entry in entries.items()
+                    )
 
             initial_count = len(missing)
             try:
                 retry_premiums(ib, missing, config, active)
             except Exception:
                 LOGGER.exception("Background premium retry failed")
+            changes = dict(premiumWarnings=premium_warnings(missing), retryingPremiums=False)
+            updated_reviews = snapshot["reviews"]
+            if len(missing) < initial_count:
+                updated_reviews = [review_details(*item, config.risk_free_rate) for item in reviewed]
+                changes["snapshot"] = {**snapshot, "reviews": updated_reviews}
+                changes["updatedAt"] = datetime.now(timezone.utc).isoformat()
             with lock:
-                if snapshots.get(key) is entry:
-                    changes = dict(premiumWarnings=premium_warnings(missing), retryingPremiums=False)
-                    if len(missing) < initial_count:
-                        changes["snapshot"] = {**snapshot, "reviews": [
-                            review_details(*item, config.risk_free_rate) for item in reviewed
-                        ]}
-                        changes["updatedAt"] = datetime.now(timezone.utc).isoformat()
-                    data.update(**changes)
-                    if state["status"] == "ready" and state["ruleset"] == key:
-                        update_state(**changes)
+                def update_snapshot(scope, changes):
+                    entry = entries[scope]
+                    if snapshots.get(scope) is entry:
+                        entry[1].update(**changes)
+                        if state["status"] == "ready" and (state["comboKey"], state["ruleset"]) == scope:
+                            update_state(**changes)
+
+                update_snapshot(cache_key, changes)
+                if target_combo is None:
+                    for index, group in enumerate(updated_reviews):
+                        scope = (group["comboKey"], key)
+                        panel_data = entries[scope][1]
+                        if not panel_data["retryingPremiums"]:
+                            continue
+                        panel_changes = dict(premiumWarnings=premium_warnings(missing_premiums([reviewed[index]])),
+                                             retryingPremiums=False)
+                        if group != snapshot["reviews"][index]:
+                            panel_changes.update(snapshot={**panel_data["snapshot"], "reviews": [group]},
+                                                 updatedAt=changes["updatedAt"])
+                        update_snapshot(scope, panel_changes)
 
     def run_worker(loop):
         # Run the event loop while waiting so IBKR can deliver socket and position
@@ -1038,6 +1090,9 @@ def create_app(args):
             action = payload.get("action", "refresh")
             if action not in ("select", "refresh", "reload"):
                 return jsonify(error="Invalid portfolio action."), 400
+            target_combo = payload.get("comboKey")
+            if target_combo is not None and (not isinstance(target_combo, str) or not target_combo):
+                return jsonify(error="Invalid combo selection."), 400
         with lock:
             if state["status"] != "loading" or not catalog:
                 rulesets, default = available_rulesets(startup)
@@ -1052,27 +1107,26 @@ def create_app(args):
                     return jsonify(error="This ruleset is unavailable. Reload the page to update the list."), 400
                 path, _ = rulesets[key]
                 filename = path.name if key == "@startup" else key
+                cache_key = (target_combo, key)
                 now = time.monotonic()
                 for cached_key, (expires_at, _) in list(snapshots.items()):
-                    if now >= expires_at or cached_key not in rulesets:
+                    if now >= expires_at or cached_key[1] not in rulesets:
                         del snapshots[cached_key]
-                if action == "reload":
-                    snapshots.clear()
-                    LOGGER.debug("Cleared ruleset snapshot cache")
-                if action == "select" and key in snapshots:
-                    _, data = snapshots[key]
-                    update_state(**data, ruleset=key, cached=True)
+                if action == "select" and cache_key in snapshots:
+                    _, data = snapshots[cache_key]
+                    update_state(**data, ruleset=key, comboKey=target_combo, cached=True)
                     LOGGER.debug("Reused cached snapshot for %s", filename)
                     return jsonify(**state, **catalog)
-                snapshots.pop(key, None)
+                snapshots.pop(cache_key, None)
                 update_state(status="loading", message=f"Reviewing positions with {filename}", ruleset=key,
+                             comboKey=target_combo,
                              positionsPreview=None, premiumWarnings=[], retryingPremiums=False, cached=False)
                 if worker_loop is None:
                     worker_loop = asyncio.new_event_loop()
                     worker_thread = threading.Thread(target=run_worker, args=(worker_loop,),
                                                      name="portfolio-refresh", daemon=True)
                     worker_thread.start()
-                worker_loop.call_soon_threadsafe(jobs.put_nowait, (key, path, filename))
+                worker_loop.call_soon_threadsafe(jobs.put_nowait, (key, path, filename, target_combo))
             elif request.method == "POST":
                 LOGGER.debug("Refresh already running for %s", state["ruleset"])
             return jsonify(**state, **catalog)
@@ -1370,12 +1424,11 @@ const percent = value => numeric(value) ? num(value * 100, 1) + "%" : "—";
 const rightName = right => right === "P" ? "Put" : "Call";
 const rightClass = right => right === "P" ? "put" : "call";
 const marketTypes = {1: "Live", 2: "Frozen", 3: "Delayed", 4: "Delayed-frozen"};
-const positionRules = new Map();
-const resultsByRuleset = new Map();
-const refreshQueue = [];
+const panelResults = new Map();
+let refreshQueue = [];
 const collapsedPanels = new Set();
 const collapsedCombos = new Set();
-let snapshot, renderedAt, rosterRuleset, defaultRuleset, revision, pendingSelection, loadingPortfolio = false;
+let snapshot, renderedAt, rosterResult, defaultRuleset, revision, pendingCombo, loadingPortfolio = false;
 let initialRefreshPending = true;
 let levels = [], charts = [], rulesetCatalog = [], blocks = [];
 let premiumWatch;
@@ -1385,11 +1438,6 @@ const positionOverlay = createPanelOverlay((panel, isOpen) => {
   if (!isOpen) maximizedPanel = undefined;
   redraw();
 });
-
-function groupKey(group) {
-  return JSON.stringify([group.account, group.symbol, group.currency,
-    ...group.current.legs.map(leg => [leg.contractId, leg.right, leg.expiry, leg.strike])]);
-}
 
 function table(headers, rows, label) {
   return '<table aria-label="' + label + '"><thead><tr>' +
@@ -1451,11 +1499,8 @@ function renderReview() {
   positionOverlay.restore(false);
   charts = [];
   blocks = (snapshot?.reviews || []).map(group => {
-    const key = groupKey(group);
-    const ruleset = positionRules.get(key) || rosterRuleset;
-    const result = resultsByRuleset.get(ruleset);
-    return result?.groups.has(key) ? {key, group: result.groups.get(key), ruleset, result} :
-      {key, group, ruleset: rosterRuleset, result: resultsByRuleset.get(rosterRuleset)};
+    const key = group.comboKey;
+    return panelResults.get(key) || {key, group, ruleset: rosterResult.ruleset, result: rosterResult};
   });
   if (!blocks.length) {
     $("review").innerHTML = '<div class="notice">No matched short put and call pairs available for review.</div>';
@@ -1464,19 +1509,7 @@ function renderReview() {
   $("review").innerHTML = blocks.map(renderBlock).join("") +
     '<p class="model-note">The white needle shows combo Δ. The longer orange needle shows put Δ and the shorter one shows call Δ. Behind the delta dial, the shaded blue needle points to Spot on the price arc. The teal IV markers show an approximate one-standard-deviation move from spot. The proposed price arc spans two standard deviations when both legs have IV. The lower and upper bounds use the put’s and call’s respective IV and time to expiry. Θ, Γ and Vega are per-share option Greeks. * Locally estimated Greek.</p>';
   for (const block of $("review").querySelectorAll(".strangle-block")) {
-    const {group} = blocks[Number(block.dataset.position)];
-    const {current, proposed, spot} = group;
-    const positions = [current, proposed].filter(Boolean);
-    const currentRange = dialRange(spot, positions);
-    const deltaLimit = Math.max(0.5, ...positions.flatMap(position =>
-      [position.comboDelta, ...position.legs.map(leg => leg.delta)]).filter(numeric)
-      .map(value => Math.ceil(Math.abs(value) * 2) / 2));
-    for (const canvas of block.querySelectorAll("canvas")) {
-      const isCurrent = canvas.dataset.dial === "current";
-      const position = isCurrent ? current : proposed;
-      const range = isCurrent ? currentRange : proposedDialRange(spot, position);
-      charts.push({canvas, position, spot, range, deltaLimit});
-    }
+    addComboCharts(block, blocks[Number(block.dataset.position)].group);
   }
   redraw();
   if (openPanel) {
@@ -1486,9 +1519,43 @@ function renderReview() {
   }
 }
 
+function addComboCharts(block, {current, proposed, spot}) {
+  const positions = [current, proposed].filter(Boolean);
+  const currentRange = dialRange(spot, positions);
+  const deltaLimit = Math.max(0.5, ...positions.flatMap(position =>
+    [position.comboDelta, ...position.legs.map(leg => leg.delta)]).filter(numeric)
+    .map(value => Math.ceil(Math.abs(value) * 2) / 2));
+  for (const canvas of block.querySelectorAll("canvas")) {
+    const isCurrent = canvas.dataset.dial === "current";
+    const position = isCurrent ? current : proposed;
+    const range = isCurrent ? currentRange : proposedDialRange(spot, position);
+    charts.push({canvas, position, spot, range, deltaLimit});
+  }
+}
+
+function updateCombo(index, block) {
+  const previous = $("review").querySelector('.strangle-block[data-position="' + index + '"]');
+  const openPanel = [":current", ":proposed"].some(suffix => block.key + suffix === maximizedPanel)
+    ? maximizedPanel : undefined;
+  if (openPanel) positionOverlay.restore(false);
+  charts = charts.filter(({canvas}) => !previous.contains(canvas));
+  previous.insertAdjacentHTML("afterend", renderBlock(block, index));
+  const replacement = previous.nextElementSibling;
+  previous.remove();
+  blocks[index] = block;
+  const firstChart = charts.length;
+  addComboCharts(replacement, block.group);
+  for (const chart of charts.slice(firstChart)) drawDial(chart);
+  if (openPanel) {
+    const panel = [...replacement.querySelectorAll("[data-panel]")]
+      .find(element => element.dataset.panel === openPanel);
+    if (panel) maximizePosition(panel);
+  }
+}
+
 function renderBlock({group, ruleset, result}, index) {
   const {symbol, currency, account, current, proposed, historicalVol, action} = group;
-  const collapsed = collapsedCombos.has(groupKey(group));
+  const collapsed = collapsedCombos.has(group.comboKey);
   const contentId = "combo-content-" + index;
   const toggleLabel = collapsed ? "Expand combo" : "Collapse combo";
   const minDte = Math.min(...current.legs.map(leg => leg.dte));
@@ -1516,7 +1583,7 @@ function renderBlock({group, ruleset, result}, index) {
       escape(new Date(result.updatedAt).toLocaleString()) + '</p>' : '') +
     '</div></div></div><div class="combo-header-actions"><div class="ruleset-controls"><label class="picker"><span class="label">Ruleset</span>' +
     '<select data-ruleset>' + options + '</select></label><button type="button" data-reload ' +
-    'title="Clear cached rulesets and reload this ruleset">Reload</button></div><button type="button" data-combo-collapse ' +
+    'title="Reload this combo with fresh data">Reload</button></div><button type="button" data-combo-collapse ' +
     'aria-controls="' + contentId + '" aria-expanded="' + !collapsed + '" aria-label="' + toggleLabel +
     '" title="' + toggleLabel + '">' + (collapsed ? '+' : '−') + '</button></div></header>';
   return '<section class="strangle-block' + (collapsed ? ' combo-collapsed' : '') + '" data-position="' + index +
@@ -1531,7 +1598,7 @@ function renderBlock({group, ruleset, result}, index) {
 function card(title, group, position, proposed, index) {
   const {symbol, spot, currency, action} = group;
   const view = proposed ? "proposed" : "current";
-  const panelKey = groupKey(group) + ":" + view;
+  const panelKey = group.comboKey + ":" + view;
   const contentId = "position-" + index + "-" + view;
   const collapsed = collapsedPanels.has(panelKey);
   const collapseLabel = collapsed ? "Expand" : "Minimize";
@@ -1787,16 +1854,17 @@ function setPortfolioBusy(busy) {
   $("refresh").disabled = busy;
   for (const control of $("review").querySelectorAll("[data-ruleset], [data-reload]")) control.disabled = busy;
   for (const block of $("review").querySelectorAll(".strangle-block")) {
-    const isPending = busy && blocks[Number(block.dataset.position)].key === pendingSelection?.key;
+    const isPending = busy && blocks[Number(block.dataset.position)].key === pendingCombo;
     block.querySelector(".card.proposed")?.setAttribute("aria-busy", String(isPending));
   }
   $("overlay-content").querySelector(".card.proposed")?.setAttribute("aria-busy",
-    String(Boolean(busy && pendingSelection && maximizedPanel === pendingSelection.key + ":proposed")));
+    String(Boolean(busy && pendingCombo && maximizedPanel === pendingCombo + ":proposed")));
 }
 
-async function load(action, ruleset, waitForUpdate = false) {
+async function load(action, ruleset, comboKey, waitForUpdate = false) {
   if (loadingPortfolio) return;
   premiumWatch?.abort();
+  if (action) pendingCombo = comboKey;
   loadingPortfolio = true;
   setPortfolioBusy(true);
   let next;
@@ -1804,7 +1872,7 @@ async function load(action, ruleset, waitForUpdate = false) {
     const url = waitForUpdate ? "/api/portfolio?after=" + revision : "/api/portfolio";
     const response = await fetch(url, action ?
       {method: "POST", headers: {"X-Dashboard-Refresh": "1", "Content-Type": "application/json"},
-       body: JSON.stringify({ruleset, action})} : {});
+       body: JSON.stringify({ruleset, action, comboKey})} : {});
     const state = await response.json();
     if (!response.ok) throw new Error(state.error || "Portfolio request failed.");
     rulesetCatalog = state.rulesets;
@@ -1816,35 +1884,40 @@ async function load(action, ruleset, waitForUpdate = false) {
     if (initialRefreshPending && state.status !== "loading") {
       next = () => {
         initialRefreshPending = false;
-        load("reload", rulesetCatalog.some(item => item.key === state.ruleset) ? state.ruleset : defaultRuleset);
+        load("reload", defaultRuleset);
       };
       return;
     }
     if (state.status === "ready" && state.snapshot) {
-      const key = state.snapshotRulesetKey;
       levels = state.deltaLevels;
-      const groups = new Map(state.snapshot.reviews.map(group => [groupKey(group), group]));
-      resultsByRuleset.set(key, {groups, updatedAt: state.updatedAt, cached: state.cached});
-      if (!snapshot || !state.cached) {
+      const result = {ruleset: state.snapshotRulesetKey, updatedAt: state.updatedAt, cached: state.cached};
+      const key = state.comboKey;
+      if (key === null) {
         snapshot = state.snapshot;
-        rosterRuleset = key;
-      }
-      for (const group of snapshot.reviews) {
-        const groupId = groupKey(group);
-        if (!positionRules.has(groupId)) positionRules.set(groupId, key);
-      }
-      if (pendingSelection?.ruleset === key) {
-        if (groups.has(pendingSelection.key)) {
-          positionRules.set(pendingSelection.key, key);
-        } else {
+        rosterResult = result;
+        const rosterKeys = new Set(snapshot.reviews.map(group => group.comboKey));
+        for (const [id, block] of panelResults) {
+          if (!rosterKeys.has(id) || block.ruleset === result.ruleset ||
+              !rulesetCatalog.some(item => item.key === block.ruleset)) panelResults.delete(id);
+        }
+        refreshQueue = refreshQueue.filter(id => panelResults.has(id));
+        showPortfolio(snapshot);
+      } else {
+        const index = blocks.findIndex(block => block.key === key);
+        const group = state.snapshot.reviews.find(group => group.comboKey === key);
+        if (index >= 0 && group) {
+          const block = {key, group, ruleset: result.ruleset, result};
+          panelResults.set(key, block);
+          updateCombo(index, block);
+        } else if (index >= 0) {
+          restoreRulesetSelection(key);
           $("notice").hidden = false;
           $("notice").classList.add("warning");
-          $("notice").textContent += " The selected ruleset did not return a review for this strangle.";
+          $("notice").textContent = state.snapshot.warnings.join(" ") ||
+            "The selected ruleset did not return a review for this strangle.";
         }
-        pendingSelection = undefined;
       }
       renderedAt = state.updatedAt;
-      showPortfolio(snapshot);
     } else if (!snapshot && state.positionsPreview && revision !== state.revision) {
       showPortfolio({positions: state.positionsPreview}, true);
     }
@@ -1852,13 +1925,16 @@ async function load(action, ruleset, waitForUpdate = false) {
     if (state.status === "idle") {
       next = () => load("select", defaultRuleset);
     } else if (state.status === "loading") {
-      next = () => load(undefined, undefined, true);
+      next = () => load(undefined, undefined, undefined, true);
     } else if (state.status === "ready" && refreshQueue.length) {
-      next = () => load("refresh", refreshQueue.shift());
+      next = () => {
+        const key = refreshQueue.shift();
+        const {ruleset} = panelResults.get(key);
+        load("refresh", ruleset, key);
+      };
     } else {
-      pendingSelection = undefined;
       refreshQueue.length = 0;
-      if (state.status === "error" && snapshot) renderReview();
+      if (state.status === "error") restoreRulesetSelection();
       if (state.retryingPremiums && !$("positions-workspace").hidden) watchPremiums();
     }
   } catch (error) {
@@ -1866,14 +1942,21 @@ async function load(action, ruleset, waitForUpdate = false) {
     $("notice").classList.remove("warning");
     $("notice").classList.add("error");
     $("notice").textContent = error.message || "Could not reach the portfolio service. Refresh to retry.";
-    pendingSelection = undefined;
     refreshQueue.length = 0;
-    renderReview();
+    restoreRulesetSelection();
   } finally {
+    if (!next) pendingCombo = undefined;
     loadingPortfolio = false;
     setPortfolioBusy(Boolean(next));
     if (next && !$("positions-workspace").hidden) next();
   }
+}
+
+function restoreRulesetSelection(key = pendingCombo) {
+  const index = blocks.findIndex(block => block.key === key);
+  if (index < 0) return;
+  $("review").querySelector('.strangle-block[data-position="' + index + '"] [data-ruleset]').value =
+    blocks[index].ruleset;
 }
 
 function showPortfolioStatus(state) {
@@ -1913,14 +1996,13 @@ async function watchPremiums() {
 }
 
 $("refresh").addEventListener("click", () => {
-  refreshQueue.push(...new Set(blocks.map(block => block.ruleset)));
-  load("refresh", refreshQueue.shift() || defaultRuleset);
+  refreshQueue.push(...blocks.filter(block => block.ruleset !== defaultRuleset).map(block => block.key));
+  load("refresh", defaultRuleset);
 });
 $("review").addEventListener("change", event => {
   if (!event.target.matches("[data-ruleset]")) return;
   const block = blocks[Number(event.target.closest(".strangle-block").dataset.position)];
-  pendingSelection = {key: block.key, ruleset: event.target.value};
-  load("select", event.target.value);
+  load("select", event.target.value, block.key);
 });
 $("review").addEventListener("click", event => {
   const comboControl = event.target.closest("[data-combo-collapse]");
@@ -1955,7 +2037,7 @@ $("review").addEventListener("click", event => {
   }
   if (!event.target.matches("[data-reload]")) return;
   const block = blocks[Number(event.target.closest(".strangle-block").dataset.position)];
-  load("reload", block.ruleset);
+  load("reload", block.ruleset, block.key);
 });
 window.addEventListener("resize", redraw);
 
