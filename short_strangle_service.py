@@ -276,8 +276,12 @@ def request_position_quote(ib, leg, args, cache, progress):
             quoted = option_premium(ticker)
             ready = all(hasattr(greeks, name) for name in ("impliedVol", "delta", "theta", "gamma", "vega"))
             model_ready = greek_value(getattr(ticker, "modelGreeks", None), "impliedVol") is not None
-            if (quoted is not None and (leg.quantity > 0 or
-                    ready and (model_ready or time.monotonic() >= prefer_model_until))) or time.monotonic() >= deadline:
+            now = time.monotonic()
+            if leg.quantity > 0:
+                greeks_ready = hasattr(greeks, "theta") or now >= prefer_model_until
+            else:
+                greeks_ready = ready and (model_ready or now >= prefer_model_until)
+            if (quoted is not None and greeks_ready) or now >= deadline:
                 break
             ib.sleep(0.25)
         result = (greeks, option_premium(ticker, greeks), check.bid_ask_mid(ticker))
@@ -512,10 +516,10 @@ def position_details(legs, spot, rate, shares, changes, wings=()):
         for leg in legs.values() if leg.delta is not None
     ]
     combo_delta = check.combo_position_delta(legs)
-    theta = [leg.theta for leg in legs.values()]
-    premium_legs = [*legs.values(), *wings]
+    combo_legs = [*legs.values(), *wings]
+    theta = [leg.theta * leg.quantity if leg.theta is not None else None for leg in combo_legs]
     time_premiums = []
-    for leg in premium_legs:
+    for leg in combo_legs:
         quote = leg.premium if leg.premium is not None else leg.mid_price
         premium = extrinsic_premium(quote, spot, leg.strike, leg.right)
         multiplier_value = safe_int(getattr(leg.contract, "multiplier", None), default=100)
@@ -573,7 +577,7 @@ def review_details(account, symbol, legs, review, rate):
     currency = legs["P"].contract.currency
     if not review.replacement_issues and (review.replacements or review.stock_shares or review.hedge_shares):
         shares = review.hedge_shares
-        proposed = position_details(updated, review.spot, rate, shares, changes)
+        proposed = position_details(updated, review.spot, rate, shares, changes, review.wings)
         for leg in proposed["legs"]:
             leg["change"] = leg["change"] or "Keep"
     return {
@@ -716,13 +720,16 @@ def collect_live(ib, args, progress, publish_positions, *, refresh_positions=Fal
                                       progress=progress, cache=cache)
                 review.wings = wings_by_pair[index]
                 for wing in review.wings:
+                    greeks = None
                     try:
-                        _, wing.premium, wing.mid_price = request_position_quote(ib, wing, group_args, cache, progress)
+                        greeks, wing.premium, wing.mid_price = request_position_quote(ib, wing, group_args, cache, progress)
                     except Exception:
                         if not ib.isConnected():
                             raise
                         LOGGER.exception("Wing quote unavailable for %s %s %s %g",
                                          wing.symbol, wing.expiry, wing.right, wing.strike)
+                    spot = review.spot or greek_value(greeks, "undPrice")
+                    apply_option_greeks(wing, greeks, spot, review.historical_vol, group_args.risk_free_rate)
                 LOGGER.debug("%s %s decision: %s", symbol, expiry, review.action_label)
                 reviews.append(review_details(account, symbol, legs, review, args.risk_free_rate))
                 reviewed.append((account, symbol, legs, review))
@@ -1329,7 +1336,7 @@ PAGE = r"""<!doctype html>
   .positive { color: var(--green); }
   .dial { position: relative; background: radial-gradient(ellipse at 50% 86%, #1b2939, transparent 64%), #101823; }
   canvas { width: 100%; height: auto; display: block; aspect-ratio: 2.12; }
-  .dial-readout { pointer-events: none; position: absolute; text-align: center; inset: 82% 0 auto; display: flex; justify-content: center; gap: clamp(12px, 4vw, 42px); }
+  .dial-readout { pointer-events: none; position: relative; text-align: center; margin-top: -8.5%; padding: 0 8px 12px; display: flex; justify-content: center; gap: clamp(12px, 4vw, 42px); }
   .dial-readout div { display: grid; gap: 2px; }
   .dial-readout strong { font: 700 clamp(16px, 2.5vw, 32px)/1 var(--mono); }
   .strike-row { display: grid; grid-template-columns: 1fr 1fr; border-block: 1px solid var(--line); gap: 0; }
@@ -1623,13 +1630,15 @@ function card(title, group, position, proposed, index) {
   if (!position) return start + '<div class="empty">' + copy + '</div></div></section>';
   const [put, call] = position.legs;
   const [ivLow, ivHigh] = position.ivMove || [];
+  const thetaTotal = signed(position.thetaSum, 4);
   const dial = '<div class="dial"><canvas data-dial="' + view + '" role="img" aria-label="Combo delta ' +
     signed(position.comboDelta) + ', short put delta ' + signed(put.delta) + ', short call delta ' +
     signed(call.delta) + ', spot ' + num(spot) + ', put strike ' + strikePrice(put.strike) +
     ', call strike ' + strikePrice(call.strike) + ', IV move lower bound ' + num(ivLow) +
     ', upper bound ' + num(ivHigh) + '"></canvas><div class="dial-readout">' +
     '<div><span class="label">Combo Δ</span><strong>' + signed(position.comboDelta) + '</strong></div>' +
-    '<div><span class="label">Spot · ' + escape(currency) + '</span><strong>' + num(spot) + '</strong></div></div></div>';
+    '<div><span class="label">Spot · ' + escape(currency) + '</span><strong>' + num(spot) + '</strong></div>' +
+    '<div><span class="label">Combo Θ/day</span><strong>' + thetaTotal + '</strong></div></div></div>';
   const strikes = '<div class="strike-row">' + position.legs.map(leg =>
     '<div class="strike"><span class="' + rightClass(leg.right) + '">' + rightName(leg.right) +
     ' strike</span><b>' + strikePrice(leg.strike) + '</b><small' + (leg.breached ? ' class="negative" title="Short strike breached"' : '') +
@@ -1655,7 +1664,7 @@ function card(title, group, position, proposed, index) {
     ]), "Estimated spot prices by absolute option delta") + '</div></details>';
   const metrics = '<div class="metrics"><span>Net Δ (shares) <b>' + signed(position.netDelta, 1) +
     '</b></span><span>Combo Δ <b>' + signed(position.comboDelta) +
-    '</b></span><span>ΣΘ/day <b>' + signed(position.thetaSum, 4) +
+    '</b></span><span>ΣΘ/day <b>' + thetaTotal +
     '</b></span><span>IV move (1σ) <b>' + num(ivLow) + ' – ' + num(ivHigh) +
     '</b></span><span>Premium move <b>' + (position.move ? position.move.map(value => num(value)).join(' – ') : '—') +
     '</b></span>' + (position.shares || group.current.shares ? '<span>Stock <b>' + qty(position.shares) + ' shares</b></span>' : '') + '</div>';

@@ -434,8 +434,10 @@ Open [Positions](http://127.0.0.1:8088/) or go directly to
   wings. The total requires quotes for every included leg and the underlying.
   Proposed trades and dials continue to follow the short-strangle rules.
 - The current and proposed cards show strikes, expiries, quantities, premiums,
-  available Greeks, share-equivalent net delta, and implied-move limits. The
-  proposed card includes the decision, reasons, legs to keep or replace, stock
+  available Greeks, share-equivalent net delta, and implied-move limits.
+  Each dial shows combo theta per day as the sum of each option’s per-share
+  theta times its signed quantity, including matched long wings.
+  The proposed card includes the decision, reasons, legs to keep or replace, stock
   hedge changes, and an estimated option credit or debit when bid/ask mids are
   available for every changed leg.
 - Use the controls in either card’s top-right corner to collapse it to a
