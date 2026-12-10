@@ -1,13 +1,43 @@
 import argparse
+import asyncio
 import unittest
 from datetime import date, timedelta
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import short_strangle_service as service
 
 
 class ComboSnapshotTests(unittest.TestCase):
+    def test_initial_margin_preview_sends_whole_option_change_as_one_what_if(self):
+        expiry = (date.today() + timedelta(days=45)).strftime("%Y%m%d")
+        old = service.check.Option("TEST", expiry, 90, "P", "SMART", conId=1, currency="USD")
+        new = service.check.Option("TEST", expiry, 85, "P", "SMART", conId=2, currency="USD")
+        kept = service.check.Option("TEST", expiry, 110, "C", "SMART", conId=3, currency="USD")
+        legs = {"P": service.DashboardLeg(old, -3), "C": service.DashboardLeg(kept, -2)}
+        replacement = service.DashboardChainQuote(new, -0.2, -0.3, 0.25)
+        review = service.GroupReview(100, 0.25, "REPOSITION", [], 0, 0, {"P": replacement}, {})
+        ib = MagicMock()
+        ib.RaiseRequestErrors = False
+        ib.reqContractDetailsAsync = AsyncMock(side_effect=lambda contract: [
+            SimpleNamespace(contract=contract, validExchanges="SMART,CBOE")
+        ])
+        ib.whatIfOrderAsync = AsyncMock(return_value=SimpleNamespace(initMarginChange="-275.00"))
+        args = SimpleNamespace(exchange="SMART")
+
+        with asyncio.Runner() as runner:
+            ib.run.side_effect = runner.run
+            service.preview_initial_margin(ib, "Account", "TEST", "USD", legs, review, [], args)
+        ib.whatIfOrderAsync.assert_awaited_once()
+        contract, order = ib.whatIfOrderAsync.await_args.args
+        self.assertEqual((contract.secType, contract.exchange), ("BAG", "CBOE"))
+        self.assertEqual([(leg.conId, leg.action, leg.ratio) for leg in contract.comboLegs],
+                         [(1, "BUY", 1), (2, "SELL", 1)])
+        self.assertEqual((order.account, order.action, order.totalQuantity), ("Account", "BUY", 3))
+        self.assertTrue(order.whatIf)
+        self.assertFalse(ib.RaiseRequestErrors)
+        self.assertEqual(service.review_details("Account", "TEST", legs, review, 0.05)["initMarginChange"], -275.0)
+
     def test_combo_theta_uses_signed_quantities_and_keeps_wings_in_proposed_position(self):
         expiry = (date.today() + timedelta(days=45)).strftime("%Y%m%d")
 
@@ -45,8 +75,7 @@ class ComboSnapshotTests(unittest.TestCase):
             for leg in legs.values():
                 leg.mid_price = 1
                 leg.theta = -0.4
-            return SimpleNamespace(replacements={}, replacement_issues={}, spot=100, historical_vol=0.25,
-                                   hedge_shares=0, stock_shares=0, reasons=[], action_label="HOLD")
+            return service.GroupReview(100, 0.25, "HOLD", [], 0, 0, {}, {})
 
         default = "short_strangle_rules.json"
         alternate = "short_strangle_rules_mpwr.json"
@@ -58,6 +87,10 @@ class ComboSnapshotTests(unittest.TestCase):
         ib = MagicMock()
         ib.isConnected.return_value = True
         ib.reqPositions.return_value = positions
+        ib.accountSummary.return_value = [
+            SimpleNamespace(account="Account", tag="ExcessLiquidity", value="12500.50", currency="EUR"),
+            SimpleNamespace(account="Account", tag="AvailableFunds", value="5000.00", currency="EUR"),
+        ]
 
         with (
             patch.object(service.check, "IB", return_value=ib),
@@ -84,6 +117,8 @@ class ComboSnapshotTests(unittest.TestCase):
                 return state
 
             roster = request("refresh", default)
+            self.assertEqual(roster["excessLiquidity"],
+                             [{"account": "Account", "value": 12500.50, "currency": "EUR"}])
             first_group, second_group = roster["snapshot"]["reviews"]
             first, second = first_group["comboKey"], second_group["comboKey"]
             self.assertAlmostEqual(first_group["current"]["thetaSum"], 0.65)

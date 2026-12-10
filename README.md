@@ -383,6 +383,47 @@ Default decision thresholds:
 The script is stateless and does not write files, send notifications, schedule
 jobs, or submit orders.
 
+### IBKR Watchlist Short-Strangle Screener
+
+The screener uses the same TWS or IB Gateway socket as Panopticon. It uses
+`IB_HOST` and `IB_PORT` when set, and otherwise connects to `127.0.0.1:7496`.
+Its default client ID is 781, so it can run alongside Panopticon. Set
+`--host`, `--port`, or `--client-id` to override these defaults.
+
+In TWS, open the desired watchlist and select **Import/Export** and then
+**Export Financial Instruments**. Save the `.csv` or `.txt` file under
+`data/watchlists/` to select it by name, or pass its full path.
+[IBKR watchlist export instructions](https://www.interactivebrokers.com/support/faq/content/34485530)
+
+A ticker-only file with one symbol per row also works. The screener resolves
+each ticker in TWS and looks up the option chain using its contract ID.
+
+```powershell
+python short_strangle_watchlist.py --list-watchlists
+python short_strangle_watchlist.py --watchlist "My Watchlist"
+python short_strangle_watchlist.py --watchlist "C:\path\to\My Watchlist.csv"
+```
+
+Run without a watchlist argument to choose from the exported lists. IBKR needs
+market-data access for the underlying and option quotes. When delayed-frozen
+mode returns an empty option book, the screener tries frozen quotes and labels
+them in the table. For symbol rows
+outside the default currency, pass `--currency` or use an export with
+contract IDs to retain the instrument identity.
+
+The screener looks for one out-of-the-money put and one out-of-the-money call
+in the same expiry and trading class. It defaults to 45 DTE within a 14-day
+window and 0.20 absolute delta within 0.08 on each leg. It checks the closest 24
+out-of-the-money strikes per side and expiry. Adjust these with `--dte`,
+`--dte-window`, `--delta`, `--delta-tolerance`, and `--strikes-per-side`.
+
+Premium is the sum of the option midpoints multiplied by the contract
+multiplier. Estimated margin uses the published standalone U.S. stock-option
+Reg T formula for USD candidates. Broker house requirements, ETF-specific
+rules, and portfolio offsets can change the actual margin. Max return
+divides midpoint premium by that estimate before fees and slippage, assuming
+both legs expire worthless. [IBKR options margin formulas](https://www.interactivebrokers.com/en/trading/margin-options.php?ex=us&hm=us&pm=1&rgt=1&rsk=0&rst=101004100808)
+
 ### Panopticon Dashboard
 
 [`short_strangle_service.py`](short_strangle_service.py) serves Panopticon, a
@@ -417,10 +458,10 @@ Open [Positions](http://127.0.0.1:8088/) or go directly to
   **IBKR positions** appears as soon as the open positions arrive. Each short
   strangle gets its own block with current and proposed cards, a ruleset
   selector, and the snapshot time.
-- The service opens a read-only IBKR session on the first Positions refresh and
-  reuses it for later refreshes and ruleset changes. It reconnects on refresh if
-  TWS or Gateway has dropped the session. The client ID stays reserved while
-  the session is open.
+- The service opens an IBKR session for account data and what-if previews on
+  the first Positions refresh and reuses it for later refreshes and ruleset
+  changes. It reconnects on refresh if TWS or Gateway has dropped the session.
+  The client ID stays reserved while the session is open.
 - Each **Ruleset** selector lists valid strategy JSON files under `data/`,
   including subfolders. It changes the proposed trade for that block using
   the same decision and strike-selection logic as `short_strangle_spot_check.py`.
@@ -440,6 +481,12 @@ Open [Positions](http://127.0.0.1:8088/) or go directly to
   The proposed card includes the decision, reasons, legs to keep or replace, stock
   hedge changes, and an estimated option credit or debit when bid/ask mids are
   available for every changed leg.
+- The Positions header shows IBKR excess liquidity in each account’s base
+  currency. The proposed card shows IBKR’s estimated initial margin change
+  from a market what-if preview when supported. A positive value means the
+  initial margin requirement increases. TWS can reject previews with its
+  **Read-Only API** setting enabled. Mixed stock and option combos require
+  SMART routing, which the TWS API excludes from margin previews.
 - Use the controls in either card’s top-right corner to collapse it to a
   summary or open it in a large overlay. **Restore** or Esc closes the overlay.
   The combo’s own control collapses both cards to a summary with the ticker,

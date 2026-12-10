@@ -18,6 +18,7 @@ from types import SimpleNamespace
 from typing import Iterable
 
 from flask import Flask, Response, abort, jsonify, request
+from ib_insync import ComboLeg, Contract, MarketOrder, RequestError
 
 import short_strangle_spot_check as check
 from ibkr_option_greeks import extrinsic_premium, option_premium, safe_int
@@ -31,6 +32,7 @@ LOGGER = logging.getLogger(__name__)
 PORTFOLIO_WAIT = 20
 RULESET_CACHE_TTL = 15 * 60
 OPTION_MODEL_GRACE = 2.0
+MARGIN_PREVIEW_TIMEOUT = 8
 
 
 def add_spot_check_arguments(parser: argparse.ArgumentParser, default_ruleset: Path) -> None:
@@ -250,6 +252,8 @@ class GroupReview:
     replacements: dict[str, check.ChainQuote | None]
     replacement_issues: dict[str, str]
     wings: list[DashboardLeg] = field(default_factory=list)
+    init_margin_change: float | None = None
+    margin_preview_issue: str = ""
 
     @property
     def action_label(self) -> str:
@@ -449,6 +453,98 @@ def propose_trade(legs, spot, historical_vol, args, stock_positions, later_expir
     )
 
 
+def broker_amount(value):
+    # IBKR can return an empty string or an unset-double sentinel for missing amounts.
+    return float(value) if check.valid_number(value) and abs(float(value)) < 1e100 else None
+
+
+def account_excess_liquidity(ib, account):
+    try:
+        summary = ib.accountSummary(account or "")
+    except Exception:
+        LOGGER.warning("Could not read IBKR excess liquidity", exc_info=True)
+        return []
+    return [
+        {"account": row.account, "value": amount, "currency": row.currency}
+        for row in summary
+        if row.tag == "ExcessLiquidity" and (amount := broker_amount(row.value)) is not None
+    ]
+
+
+async def option_margin_combo(ib, symbol, currency, changes, exchange):
+    details_by_leg = await asyncio.gather(*(
+        ib.reqContractDetailsAsync(option_market_contract(contract, exchange)) for contract, _ in changes
+    ))
+    quantities = defaultdict(int)
+    routes_by_id = {}
+    for details, (_, quantity) in zip(details_by_leg, changes):
+        if len(details) != 1 or not details[0].contract.conId:
+            raise ValueError("IBKR could not identify every option in the margin preview.")
+        detail = details[0]
+        con_id = detail.contract.conId
+        quantities[con_id] += quantity
+        routes_by_id[con_id] = detail.validExchanges.split(",")
+    quantities = {con_id: qty for con_id, qty in quantities.items() if qty}
+    if not quantities:
+        raise ValueError("The proposal makes no net option changes to preview.")
+    common_routes = [
+        route for route in routes_by_id[next(iter(quantities))]
+        if route and route != "SMART" and all(route in routes_by_id[con_id] for con_id in quantities)
+    ]
+    if not common_routes:
+        raise ValueError("IBKR did not list a common direct exchange for this combo’s margin preview.")
+    route = exchange if exchange in common_routes else common_routes[0]
+    size = math.gcd(*quantities.values())
+    combo = Contract(secType="BAG", symbol=symbol, currency=currency, exchange=route, comboLegs=[
+        ComboLeg(conId=con_id, ratio=abs(qty) // size, action="BUY" if qty > 0 else "SELL", exchange=route)
+        for con_id, qty in quantities.items()
+    ])
+    return combo, "BUY", size
+
+
+def preview_initial_margin(ib, account, symbol, currency, legs, review, stock_positions, args):
+    shares = review.hedge_shares - review.stock_shares
+    if review.replacement_issues or not (review.replacements or shares):
+        return
+    if review.replacements and shares:
+        review.margin_preview_issue = "IBKR does not support TWS margin previews for mixed stock and option combos."
+        return
+
+    async def preview():
+        if shares:
+            if len(stock_positions) > 1:
+                raise ValueError("The proposal spans multiple stock contracts.")
+            contract = (check.market_contract(stock_positions[0].contract, args.stock_exchange)
+                        if stock_positions else check.Stock(symbol, args.stock_exchange, currency))
+            action, quantity = ("BUY" if shares > 0 else "SELL"), abs(shares)
+        else:
+            changes = []
+            for right, replacement in review.replacements.items():
+                leg = legs[right]
+                if not leg.quantity or int(leg.quantity) != leg.quantity:
+                    raise ValueError("IBKR requires whole option contracts for this margin preview.")
+                changes.extend(((leg.contract, -int(leg.quantity)), (replacement.contract, int(leg.quantity))))
+            contract, action, quantity = await option_margin_combo(ib, symbol, currency, changes, args.exchange)
+        order = MarketOrder(action, quantity, account=account, whatIf=True)
+        return await ib.whatIfOrderAsync(contract, order)
+
+    raise_request_errors = ib.RaiseRequestErrors
+    try:
+        ib.RaiseRequestErrors = True
+        state = ib.run(asyncio.wait_for(preview(), MARGIN_PREVIEW_TIMEOUT))
+        review.init_margin_change = broker_amount(getattr(state, "initMarginChange", None))
+    except ValueError as exc:
+        review.margin_preview_issue = str(exc)
+    except RequestError as exc:
+        review.margin_preview_issue = f"IBKR rejected the preview ({exc.code}). {exc.message}"
+    except Exception:
+        LOGGER.warning("IBKR initial margin preview failed for %s", symbol, exc_info=True)
+    finally:
+        ib.RaiseRequestErrors = raise_request_errors
+    if review.init_margin_change is None and not review.margin_preview_issue:
+        review.margin_preview_issue = "IBKR did not return an initial margin change for this preview."
+
+
 def multiplier(contract):
     value = getattr(contract, "multiplier", None)
     return float(value) if check.valid_number(value) and float(value) > 0 else 100.0
@@ -593,6 +689,8 @@ def review_details(account, symbol, legs, review, rate):
         "proposed": proposed,
         "issues": review.replacement_issues,
         "tradeShares": review.hedge_shares - review.stock_shares,
+        "initMarginChange": review.init_margin_change,
+        "marginPreviewIssue": review.margin_preview_issue,
         "cashFlow": sum(cash_flows) if cash_flows and len(cash_flows) == len(review.replacements) else None,
         "replacementNeeded": bool(review.replacements),
     }
@@ -716,7 +814,8 @@ def collect_live(ib, args, progress, publish_positions, *, refresh_positions=Fal
             try:
                 group_args = argparse.Namespace(**vars(args))
                 group_args.currency = currency or args.currency
-                review = review_group(ib, symbol, legs, group_args, stock[(account, symbol, currency)],
+                stock_positions = stock[(account, symbol, currency)]
+                review = review_group(ib, symbol, legs, group_args, stock_positions,
                                       progress=progress, cache=cache)
                 review.wings = wings_by_pair[index]
                 for wing in review.wings:
@@ -730,6 +829,10 @@ def collect_live(ib, args, progress, publish_positions, *, refresh_positions=Fal
                                          wing.symbol, wing.expiry, wing.right, wing.strike)
                     spot = review.spot or greek_value(greeks, "undPrice")
                     apply_option_greeks(wing, greeks, spot, review.historical_vol, group_args.risk_free_rate)
+                if review.replacements or review.stock_shares or review.hedge_shares:
+                    progress(f"Previewing initial margin for {symbol} · {expiry}")
+                    preview_initial_margin(ib, account, symbol, group_args.currency, legs, review, stock_positions,
+                                           group_args)
                 LOGGER.debug("%s %s decision: %s", symbol, expiry, review.action_label)
                 reviews.append(review_details(account, symbol, legs, review, args.risk_free_rate))
                 reviewed.append((account, symbol, legs, review))
@@ -859,7 +962,7 @@ def create_app(args):
     _, default_ruleset = available_rulesets(startup)
     state = {"status": "idle", "message": "", "snapshot": None, "updatedAt": None,
              "ruleset": default_ruleset, "snapshotRuleset": None, "snapshotRulesetKey": None,
-             "comboKey": None,
+             "comboKey": None, "excessLiquidity": [],
              "revision": 0, "positionsPreview": None,
              "premiumWarnings": [], "retryingPremiums": False, "cached": False}
     catalog = {}
@@ -898,11 +1001,12 @@ def create_app(args):
                 ib.connect(config.host, config.port, clientId=config.client_id, timeout=8, readonly=True)
                 ib.reqMarketDataType(config.market_data_type)
             try:
-                snapshot = collect_live(ib, config, progress, publish_positions,
-                                        refresh_positions=reusing_session, target_combo=target_combo)
+                snapshot, reviewed = collect_live(ib, config, progress, publish_positions,
+                                                  refresh_positions=reusing_session, target_combo=target_combo)
+                excess_liquidity = account_excess_liquidity(ib, config.account)
                 if not ib.isConnected():
                     raise ConnectionError("IBKR disconnected during the refresh.")
-                return snapshot
+                return snapshot, reviewed, excess_liquidity
             except Exception:
                 if attempt or ib.isConnected():
                     raise
@@ -922,11 +1026,12 @@ def create_app(args):
                 return
             if config.demo:
                 snapshot, reviewed = collect_demo(config), []
+                excess_liquidity = []
                 if target_combo is not None:
                     snapshot["positions"] = []
                     snapshot["reviews"] = [group for group in snapshot["reviews"] if group["comboKey"] == target_combo]
             else:
-                snapshot, reviewed = live_snapshot(config, target_combo)
+                snapshot, reviewed, excess_liquidity = live_snapshot(config, target_combo)
             missing = missing_premiums(reviewed)
             data = dict(status="ready", message="", snapshot=snapshot, snapshotRuleset=filename,
                         snapshotRulesetKey=key,
@@ -946,7 +1051,7 @@ def create_app(args):
             with lock:
                 if target_combo is None or snapshot["reviews"]:
                     snapshots.update(entries)
-                update_state(**data, cached=False)
+                update_state(**data, cached=False, excessLiquidity=excess_liquidity)
             LOGGER.debug("Refresh finished in %.1fs with %d reviews and %d warnings",
                          time.monotonic() - started, len(snapshot["reviews"]), len(snapshot["warnings"]))
         except Exception as exc:
@@ -1262,6 +1367,7 @@ PAGE = r"""<!doctype html>
   .brand strong { font-size: 15px; letter-spacing: .12em; text-transform: uppercase; }
   .logo { width: 34px; height: 34px; display: grid; place-items: center; border: 1px solid #375d7f; border-radius: 9px; color: var(--blue); background: #16283a; font: bold 22px var(--mono); }
   .connection { flex-wrap: wrap; justify-content: flex-end; color: var(--muted); font-size: 13px; }
+  #excess-liquidity strong { color: var(--text); }
   .workspace-tabs { display: flex; flex-wrap: wrap; gap: 7px; padding-block: 0 11px; }
   .workspace-tabs button { background: transparent; color: var(--muted); }
   .workspace-tabs button[aria-selected="true"] { background: #1b2a3c; color: var(--text); border-color: #52779c; }
@@ -1392,6 +1498,7 @@ PAGE = r"""<!doctype html>
   <div class="bar">
     <div class="brand"><span class="logo" aria-hidden="true">Δ</span><strong>Panopticon</strong></div>
     <div class="connection" id="position-connection">
+      <span id="excess-liquidity">Excess liquidity <strong>—</strong></span>
       <span class="feed" id="feed">IBKR</span>
       <button id="refresh" type="button">Refresh positions</button>
     </div>
@@ -1433,6 +1540,7 @@ const rightClass = right => right === "P" ? "put" : "call";
 const marketTypes = {1: "Live", 2: "Frozen", 3: "Delayed", 4: "Delayed-frozen"};
 const panelResults = new Map();
 let refreshQueue = [];
+let excessLiquidity = [];
 const collapsedPanels = new Set();
 const collapsedCombos = new Set();
 let snapshot, renderedAt, rosterResult, defaultRuleset, revision, pendingCombo, loadingPortfolio = false;
@@ -1479,8 +1587,16 @@ function expiries(group) {
 }
 
 function tradeCopy(group) {
-  const {tradeShares, replacementNeeded, cashFlow, currency, issues, action, reasons} = group;
+  const {account, tradeShares, replacementNeeded, cashFlow, currency, issues, action, reasons,
+    initMarginChange, marginPreviewIssue} = group;
   const messages = [];
+  if (tradeShares || replacementNeeded) {
+    const baseCurrency = excessLiquidity.find(row => row.account === account)?.currency;
+    const margin = numeric(initMarginChange) ? signed(initMarginChange, 2) : "Unavailable";
+    messages.push('<span title="IBKR initMarginChange">Initial margin change</span> <strong>' + margin +
+      (numeric(initMarginChange) && baseCurrency ? ' ' + escape(baseCurrency) : '') + '</strong>' +
+      (marginPreviewIssue ? ' · ' + escape(marginPreviewIssue) : ''));
+  }
   if (tradeShares) {
     const side = tradeShares < 0 ? "Sell" : group.current.shares < 0 ? "Buy to cover" : "Buy";
     messages.push(side + ' ' + qty(Math.abs(tradeShares)) + ' ' + escape(group.symbol) + ' shares');
@@ -1889,6 +2005,11 @@ async function load(action, ruleset, comboKey, waitForUpdate = false) {
     const feed = $("feed");
     feed.textContent = state.demo ? "Demo data" : "IBKR · " + marketTypes[state.marketDataType];
     feed.dataset.status = state.status;
+    excessLiquidity = state.excessLiquidity;
+    const multiAccount = new Set(excessLiquidity.map(row => row.account)).size > 1;
+    $("excess-liquidity").innerHTML = 'Excess liquidity ' + (excessLiquidity.map(row =>
+      (multiAccount ? escape(row.account) + ' ' : '') + '<strong>' + num(row.value) + ' ' +
+      escape(row.currency) + '</strong>').join(' · ') || '<strong>—</strong>');
     showPortfolioStatus(state);
     if (initialRefreshPending && state.status !== "loading") {
       next = () => {
