@@ -395,8 +395,10 @@ In TWS, open the desired watchlist and select **Import/Export** and then
 `data/watchlists/` to select it by name, or pass its full path.
 [IBKR watchlist export instructions](https://www.interactivebrokers.com/support/faq/content/34485530)
 
-A ticker-only file with one symbol per row also works. The screener resolves
-each ticker in TWS and looks up the option chain using its contract ID.
+A ticker-only file with one symbol per row also works. The screener keeps
+exports marked `AMEX` or `SMART/AMEX` and plain tickers with an AMEX
+primary listing in TWS. It looks up the option chain using the resolved
+contract ID and shows only complete strangles.
 
 ```powershell
 python short_strangle_watchlist.py --list-watchlists
@@ -407,15 +409,24 @@ python short_strangle_watchlist.py --watchlist "C:\path\to\My Watchlist.csv"
 Run without a watchlist argument to choose from the exported lists. IBKR needs
 market-data access for the underlying and option quotes. When delayed-frozen
 mode returns an empty option book, the screener tries frozen quotes and labels
-them in the table. For symbol rows
-outside the default currency, pass `--currency` or use an export with
-contract IDs to retain the instrument identity.
+them in the table.
+
+Progress and skip reasons appear immediately on stderr. The screener moves
+to the next ticker after a request timeout or when a ticker reaches its
+60-second limit. Use `--ticker-timeout` to adjust that limit and `--quote-wait`
+to adjust the wait for each batch of quotes.
 
 The screener looks for one out-of-the-money put and one out-of-the-money call
 in the same expiry and trading class. It defaults to 45 DTE within a 14-day
 window and 0.20 absolute delta within 0.08 on each leg. It checks the closest 24
 out-of-the-money strikes per side and expiry. Adjust these with `--dte`,
 `--dte-window`, `--delta`, `--delta-tolerance`, and `--strikes-per-side`.
+
+The table shows the underlying spot, each leg's IV and the underlying's
+52-week IV rank. Rank locates IBKR's current 30-day implied volatility
+between the low and high of its last 52 weeks of daily IV closes. The
+table flags when the screener uses the latest daily IV in place of a live
+IV tick. [IBKR IV history](https://www.interactivebrokers.com/support/faq/content/obtain-historical-option-implied-volatility-69655008)
 
 Premium is the sum of the option midpoints multiplied by the contract
 multiplier. Estimated margin uses the published standalone U.S. stock-option

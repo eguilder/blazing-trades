@@ -2,6 +2,7 @@
 
 import argparse
 import csv
+import logging
 import math
 import os
 import sys
@@ -11,13 +12,45 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 from pathlib import Path
 
-from ib_insync import Contract
+from ib_insync import Contract, RequestError
 
 import short_strangle_spot_check as check
 
 
 DEFAULT_WATCHLIST_DIR = Path(__file__).resolve().parent / "data" / "watchlists"
 QUOTE_LABELS = {2: "frozen", 3: "delayed", 4: "frozen delayed"}
+
+
+def report(message):
+    print(message, file=sys.stderr, flush=True)
+
+
+class TickerScan:
+    def __init__(self, ib, symbol, timeout):
+        self.ib = ib
+        self.symbol = symbol
+        self.deadline = time.monotonic() + timeout
+        self.step = "starting scan"
+
+    def report(self, message):
+        report(f"{self.symbol} | {message}")
+
+    def start(self, step, limit=30):
+        self.step = step
+        seconds = min(limit, self.deadline - time.monotonic())
+        if seconds <= 0:
+            raise TimeoutError("ticker time limit reached")
+        self.ib.RequestTimeout = seconds
+        self.report(f"{step} (up to {seconds:.1f}s)")
+        return seconds
+
+    def check_time(self):
+        if time.monotonic() >= self.deadline:
+            raise TimeoutError("ticker time limit reached")
+
+
+class ScanSkipped(Exception):
+    pass
 
 
 @dataclass(frozen=True)
@@ -32,6 +65,7 @@ class WatchlistEntry:
 class OptionQuote:
     contract: Contract
     delta: float
+    iv: float
     bid: float
     ask: float
     data_status: int
@@ -106,35 +140,46 @@ def resolve_underlying(ib, entry, args):
             if hint and hint != "SMART":
                 qualified = [stock for stock in qualified if stock.primaryExchange == hint]
     else:
-        return None, "Requires a stock or ETF underlying"
+        return None
     if len(qualified) != 1:
-        return None, "Could not uniquely resolve the contract in TWS"
+        return None
     underlying = qualified[0]
     if underlying.secType != "STK":
-        return None, "Requires a stock or ETF underlying"
+        return None
     if not entry.conid:
         underlying.exchange = args.stock_exchange
-    return underlying, ""
+    return underlying
+
+
+def valid_iv(value):
+    return check.valid_number(value) and 0 < float(value) < 1e100
 
 
 def stock_spot(ib, underlying, wait):
-    ticker = ib.reqMktData(underlying, "221", False, False)
+    ticker = ib.reqMktData(underlying, "106,221", False, False)
     try:
-        deadline = time.monotonic() + wait
+        start = time.monotonic()
+        deadline = start + wait
+        iv_deadline = min(deadline, start + 1)
         while True:
+            now = time.monotonic()
+            iv = getattr(ticker, "impliedVolatility", None)
+            iv = float(iv) if valid_iv(iv) else None
             midpoint = check.bid_ask_mid(ticker)
             if midpoint is not None and midpoint > 0:
-                return midpoint, ticker.marketDataType, ""
-            current = next((value for value in (ticker.markPrice, ticker.last)
-                            if check.valid_number(value) and value > 0), None)
-            if current is not None:
-                return current, ticker.marketDataType, "spot uses mark or last price"
-            if time.monotonic() >= deadline:
+                if iv is not None or now >= iv_deadline:
+                    return midpoint, ticker.marketDataType, "", iv
+            else:
+                current = next((value for value in (ticker.markPrice, ticker.last)
+                                if check.valid_number(value) and value > 0), None)
+                if current is not None and (iv is not None or now >= iv_deadline):
+                    return current, ticker.marketDataType, "spot uses mark or last price", iv
+            if now >= deadline:
                 close = ticker.close
                 if check.valid_number(close) and close > 0:
-                    return close, ticker.marketDataType, "spot uses prior close"
-                return None, ticker.marketDataType, ""
-            ib.sleep(0.25)
+                    return close, ticker.marketDataType, "spot uses prior close", iv
+                return None, ticker.marketDataType, "", iv
+            ib.sleep(min(0.25, deadline - now))
     finally:
         ib.cancelMktData(underlying)
 
@@ -147,26 +192,35 @@ def option_quote(contract, ticker):
     delta = float(greeks.delta)
     if not 0 < (-delta if contract.right == "P" else delta) <= 1:
         return None
-    return OptionQuote(contract, delta, ticker.bid, ticker.ask, ticker.marketDataType)
+    sources = (greeks, *(getattr(ticker, name, None) for name in ("modelGreeks", "lastGreeks", "bidGreeks", "askGreeks")))
+    iv = next((float(value) for source in sources if valid_iv(value := getattr(source, "impliedVol", None))), None)
+    if iv is None:
+        return None
+    return OptionQuote(contract, delta, iv, ticker.bid, ticker.ask, ticker.marketDataType)
 
 
-def quote_options(ib, contracts, wait):
+def quote_options(ib, contracts, wait, progress, expiry, frozen=False):
     quotes = []
     for start in range(0, len(contracts), check.CHAIN_QUOTE_BATCH_SIZE):
+        batch_contracts = contracts[start:start + check.CHAIN_QUOTE_BATCH_SIZE]
+        feed = "frozen option quotes" if frozen else "option quotes"
+        timeout = progress.start(f"{expiry} waiting for {feed} on {len(batch_contracts)} contracts", wait)
         subscriptions = []
         try:
-            for contract in contracts[start:start + check.CHAIN_QUOTE_BATCH_SIZE]:
+            for contract in batch_contracts:
                 subscriptions.append((contract, ib.reqMktData(contract, "", False, False)))
-            deadline = time.monotonic() + wait
+            deadline = min(progress.deadline, time.monotonic() + timeout)
             while True:
                 batch = [option_quote(contract, ticker) for contract, ticker in subscriptions]
-                if all(batch) or time.monotonic() >= deadline:
+                remaining = deadline - time.monotonic()
+                if all(batch) or remaining <= 0:
                     quotes.extend(quote for quote in batch if quote is not None)
                     break
-                ib.sleep(0.25)
+                ib.sleep(min(0.25, remaining))
         finally:
             for contract, _ in subscriptions:
                 ib.cancelMktData(contract)
+        progress.check_time()
     return quotes
 
 
@@ -186,12 +240,13 @@ def expiry_definitions(ib, underlying, first, last, preferred_exchange):
     return by_expiry
 
 
-def candidate_contracts(ib, underlying, expiry, definitions, spot, limit):
+def candidate_contracts(ib, underlying, expiry, definitions, spot, limit, progress):
     contracts = {}
     for (trading_class, multiplier), exchange in definitions.items():
         # Query one expiry and trading class so only actually listed strikes are quoted.
         template = check.Option(underlying.symbol, expiry.strftime("%Y%m%d"), 0, "", exchange,
                                 multiplier=multiplier, currency=underlying.currency, tradingClass=trading_class)
+        progress.start(f"{expiry} looking up {trading_class} contracts")
         for detail in ib.reqContractDetails(template):
             contract = detail.contract
             if (contract.conId and check.parse_expiry(contract.lastTradeDateOrContractMonth) == expiry
@@ -238,33 +293,62 @@ def reg_t_margin(spot, put, call):
     return (max(put_risk, call_risk) + put.midpoint + call.midpoint) * float(put.contract.multiplier)
 
 
-def scan_instrument(ib, underlying, today, args):
-    spot, stock_data_status, spot_note = stock_spot(ib, underlying, args.quote_wait)
+def underlying_iv_rank(ib, underlying, current_iv, progress):
+    timeout = progress.start("requesting 52-week IV history")
+    start = time.monotonic()
+    # Let ib_insync cancel the historical request before its outer sync wait ends.
+    ib.RequestTimeout = timeout + 1
+    raise_request_errors = ib.RaiseRequestErrors
+    ib.RaiseRequestErrors = True
+    try:
+        bars = ib.reqHistoricalData(underlying, endDateTime="", durationStr="52 W", barSizeSetting="1 day",
+                                   whatToShow="OPTION_IMPLIED_VOLATILITY", useRTH=True, timeout=timeout)
+    finally:
+        ib.RaiseRequestErrors = raise_request_errors
+    progress.check_time()
+    if not bars and time.monotonic() - start >= timeout:
+        raise TimeoutError("IBKR did not return IV history")
+    closes = [float(bar.close) for bar in sorted(bars, key=lambda bar: bar.date) if valid_iv(bar.close)]
+    if not closes:
+        return None, False
+    low, high = min(closes), max(closes)
+    if high == low:
+        return None, False
+    value = closes[-1] if current_iv is None else current_iv
+    return max(0.0, min(1.0, (value - low) / (high - low))), current_iv is None
+
+
+def scan_instrument(ib, underlying, today, args, progress):
+    wait = progress.start("waiting for stock spot and 30-day IV", args.quote_wait)
+    spot, stock_data_status, spot_note, current_iv = stock_spot(ib, underlying, wait)
+    progress.check_time()
     if spot is None:
-        return None, "Underlying quote unavailable"
+        raise ScanSkipped("IBKR returned no usable stock price")
     target = today + timedelta(days=args.dte)
     window = timedelta(days=args.dte_window)
+    progress.start("requesting the option chain")
     definitions = expiry_definitions(ib, underlying, max(target - window, today + timedelta(days=1)), target + window,
                                     args.exchange)
     if not definitions:
-        return None, "No listed option expiration in the DTE window"
+        raise ScanSkipped("no listed expiration in the DTE window")
+    progress.report(f"found {len(definitions)} expirations in the DTE window")
     best = None
-    had_contracts = had_quotes = False
+    had_quotes = False
     for expiry in sorted(definitions, key=lambda expiry: (abs((expiry - target).days), expiry)):
         distance = abs((expiry - target).days)
         if best and distance > best[0]:
             break
-        contracts = candidate_contracts(ib, underlying, expiry, definitions[expiry], spot, args.strikes_per_side)
-        had_contracts |= bool(contracts)
-        quotes = quote_options(ib, contracts, args.quote_wait)
+        contracts = candidate_contracts(ib, underlying, expiry, definitions[expiry], spot, args.strikes_per_side, progress)
+        quotes = quote_options(ib, contracts, args.quote_wait, progress, expiry)
         if contracts and not quotes and args.market_data_type == 4:
             # TWS can deliver live ticks for entitled contracts in mode 4.
             # Try the last frozen book when the live option book is empty.
             ib.reqMarketDataType(2)
             try:
-                quotes = quote_options(ib, contracts, args.quote_wait)
+                quotes = quote_options(ib, contracts, args.quote_wait, progress, expiry, frozen=True)
             finally:
                 ib.reqMarketDataType(args.market_data_type)
+        progress.report(f"{expiry} received {len(quotes)} usable option quotes out of {len(contracts)} contracts")
         had_quotes |= bool(quotes)
         pair = select_strangle(quotes, args.delta, args.delta_tolerance)
         if pair:
@@ -272,31 +356,32 @@ def scan_instrument(ib, underlying, today, args):
             if best is None or score < best:
                 best, selected_expiry, selected_pair = score, expiry, pair
     if best is None:
-        if not had_contracts:
-            return None, "No matching option contracts in the DTE window"
-        if not had_quotes:
-            return None, "Option bid/ask or delta unavailable"
-        return None, "No quoted same-expiry pair within the delta window"
+        progress.check_time()
+        if had_quotes:
+            raise ScanSkipped("no quoted put and call in the same expiry and delta range")
+        raise ScanSkipped("no contracts with usable bid/ask, delta and IV in the DTE window")
     put, call = selected_pair
-    currency = underlying.currency
+    rank, uses_daily_iv = underlying_iv_rank(ib, underlying, current_iv, progress)
+    if rank is None:
+        raise ScanSkipped("insufficient IBKR IV history to calculate a 52-week rank")
     premium = (put.midpoint + call.midpoint) * float(put.contract.multiplier)
-    margin = reg_t_margin(spot, put, call) if currency == "USD" else None
+    margin = reg_t_margin(spot, put, call)
     notes = sorted({QUOTE_LABELS[status] for status in (put.data_status, call.data_status, stock_data_status)
                     if status in QUOTE_LABELS})
     if spot_note:
         notes.append(spot_note)
-    if margin is None:
-        notes.append("Reg T estimate is available for USD stock options")
+    if uses_daily_iv:
+        notes.append("rank uses latest daily IV")
     return (
-        selected_expiry.isoformat(), str((selected_expiry - today).days),
-        f"{put.contract.strike:g} ({put.delta:+.3f})", f"{call.contract.strike:g} ({call.delta:+.3f})",
-        f"{premium:,.2f} {currency}", f"{margin:,.2f} {currency}" if margin else "-",
-        f"{premium / margin:.2%}" if margin else "-",
-    ), ", ".join(notes) or "-"
+        f"{spot:,.2f} USD", f"{rank:.1%}", selected_expiry.isoformat(), str((selected_expiry - today).days),
+        f"{put.contract.strike:g} ({put.delta:+.3f})", f"{put.iv:.1%}",
+        f"{call.contract.strike:g} ({call.delta:+.3f})", f"{call.iv:.1%}",
+        f"{premium:,.2f} USD", f"{margin:,.2f} USD", f"{premium / margin:.2%}", ", ".join(notes) or "-",
+    )
 
 
 def print_table(rows):
-    header = ("Ticker", "Expiry", "DTE", "Put strike (delta)", "Call strike (delta)",
+    header = ("Ticker", "Spot", "IV rank (52w)", "Expiry", "DTE", "Put strike (delta)", "Put IV", "Call strike (delta)", "Call IV",
               "Mid premium", "Est. margin", "Max return", "Notes")
     widths = [max(map(len, column)) for column in zip(header, *rows)]
     print("  ".join(value.ljust(width) for value, width in zip(header, widths)).rstrip())
@@ -324,11 +409,13 @@ def main(argv=None):
     parser.add_argument("--delta-tolerance", type=float, default=0.08, help="Maximum absolute delta error per leg")
     parser.add_argument("--strikes-per-side", type=int, default=24, help="Closest OTM strikes to check per side and expiry")
     parser.add_argument("--quote-wait", type=float, default=check.DEFAULT_WAIT, help="Seconds to collect fields per quote batch")
+    parser.add_argument("--ticker-timeout", type=float, default=60, help="Maximum scan time per ticker in seconds (default 60)")
     args = parser.parse_args(argv)
     if not (1 <= args.port <= 65535 and args.client_id > 0 and 0 < args.dte <= 730 and 0 <= args.dte_window <= 365
             and 0 < args.delta < 1 and 0 <= args.delta_tolerance < 1 and args.strikes_per_side > 0
-            and math.isfinite(args.quote_wait) and args.quote_wait >= 0.5):
-        parser.error("Check the port, client ID, DTE and delta targets, strike count, and quote wait (at least 0.5 seconds).")
+            and math.isfinite(args.quote_wait) and args.quote_wait >= 0.5
+            and math.isfinite(args.ticker_timeout) and args.ticker_timeout >= 0.5):
+        parser.error("Check the port, client ID, DTE and delta targets, strike count, and wait limits (at least 0.5 seconds).")
 
     try:
         directory = args.watchlists_dir.expanduser()
@@ -346,35 +433,58 @@ def main(argv=None):
         entries = read_watchlist(path)
         if not entries:
             raise ValueError(f"No ticker rows found in {path}. Use a TWS .csv or .txt export.")
+        entries = [entry for entry in entries if not entry.exchange or
+                   "AMEX" in entry.exchange.upper().replace(":", "/").split("/")]
+        if not entries:
+            print("No AMEX entries found.")
+            return 0
+        report(f"{path.name} | {len(entries)} eligible watchlist entries, up to {args.ticker_timeout:g}s per ticker")
+        report(f"Connecting to TWS or IB Gateway at {args.host}:{args.port} (client ID {args.client_id})...")
         try:
             ib = connect(args)
+        except TimeoutError as exc:
+            raise RuntimeError(f"Timed out waiting for TWS or IB Gateway at {args.host}:{args.port} "
+                               f"(client ID {args.client_id}).") from exc
         except Exception as exc:
             raise RuntimeError(f"Could not connect to TWS or IB Gateway at {args.host}:{args.port} "
                                f"(client ID {args.client_id}). {exc}") from exc
+        report("Connected.")
         try:
             today = date.today()
             rows = []
             seen = set()
             for entry in entries:
-                print(f"Scanning {entry.symbol}...", file=sys.stderr)
-                ticker = entry.symbol
+                progress = TickerScan(ib, entry.symbol, args.ticker_timeout)
                 try:
-                    underlying, note = resolve_underlying(ib, entry, args)
-                    values = None
-                    if underlying is not None:
-                        if underlying.conId in seen:
-                            continue
-                        seen.add(underlying.conId)
-                        ticker = underlying.symbol
-                        values, note = scan_instrument(ib, underlying, today, args)
-                except (ValueError, TimeoutError) as exc:
-                    values, note = None, str(exc) or "IBKR request timed out"
-                rows.append((ticker, *(values or ("-",) * 7), note))
+                    progress.start("resolving stock contract")
+                    underlying = resolve_underlying(ib, entry, args)
+                    if underlying is None:
+                        raise ScanSkipped("no unique stock contract found in TWS")
+                    if underlying.currency != "USD":
+                        raise ScanSkipped("the margin estimate requires a USD stock contract")
+                    if underlying.conId in seen:
+                        continue
+                    if not entry.exchange and underlying.primaryExchange != "AMEX":
+                        continue
+                    seen.add(underlying.conId)
+                    values = scan_instrument(ib, underlying, today, args, progress)
+                    rows.append((underlying.symbol, *values))
+                    progress.report("complete")
+                except TimeoutError as exc:
+                    reason = f" ({exc})" if str(exc) else ""
+                    progress.report(f"timed out while {progress.step}{reason}; skipped")
+                except ScanSkipped as exc:
+                    progress.report(f"skipped: {exc}")
+                except (ValueError, RequestError) as exc:
+                    progress.report(f"{progress.step} failed: {exc}; skipped")
         finally:
             ib.disconnect()
-        print(f"\n{path.stem} | One short contract per leg | {today.isoformat()}\n")
-        print_table(rows)
-        print("\nMax return = midpoint premium / estimated standalone Reg T margin, before fees and slippage.")
+        print(f"\n{path.stem} | AMEX | One short contract per leg | {today.isoformat()}\n")
+        if rows:
+            print_table(rows)
+            print("\nMax return = midpoint premium / estimated standalone Reg T margin, before fees and slippage.")
+        else:
+            print("No complete AMEX strangles found.")
         return 0
     except (ValueError, RuntimeError, OSError, EOFError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
@@ -382,4 +492,5 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    logging.getLogger("ib_insync").setLevel(logging.CRITICAL)
     raise SystemExit(main())
