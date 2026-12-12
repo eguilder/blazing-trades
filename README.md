@@ -418,9 +418,13 @@ to adjust the wait for each batch of quotes.
 
 The screener looks for one out-of-the-money put and one out-of-the-money call
 in the same expiry and trading class. It defaults to 45 DTE within a 14-day
-window and 0.20 absolute delta within 0.08 on each leg. It checks the closest 24
-out-of-the-money strikes per side and expiry. Adjust these with `--dte`,
-`--dte-window`, `--delta`, `--delta-tolerance`, and `--strikes-per-side`.
+window and 0.20 absolute delta within 0.08 on each leg. It uses the underlying's
+30-day IV to estimate the target-delta strikes for each expiry, then qualifies
+and quotes up to four nearby out-of-the-money strikes per side. It chooses the
+closest quoted deltas within tolerance. If IV is unavailable or the first pass
+finds no matching pair, it checks the listed out-of-the-money strikes nearest
+spot, up to 24 per side by default, reusing quotes from the first pass. Adjust the
+scan with `--dte`, `--dte-window`, `--delta`, `--delta-tolerance`, and `--strikes-per-side`.
 
 The table shows the underlying spot, each leg's IV and the underlying's
 52-week IV rank. Rank locates IBKR's current 30-day implied volatility
