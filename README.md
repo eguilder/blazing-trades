@@ -407,9 +407,9 @@ python short_strangle_watchlist.py --watchlist "C:\path\to\My Watchlist.csv"
 ```
 
 Run without a watchlist argument to choose from the exported lists. IBKR needs
-market-data access for the underlying and option quotes. When delayed-frozen
-mode returns an empty option book, the screener tries frozen quotes and labels
-them in the table.
+market-data access for the underlying. When delayed-frozen mode returns an
+empty option book for either leg, the screener tries frozen quotes for that leg
+and labels them in the table. The strikes are shown even when quotes are unavailable.
 
 Progress and skip reasons appear immediately on stderr. The screener moves
 to the next ticker after a request timeout or when a ticker reaches its
@@ -418,19 +418,19 @@ to adjust the wait for each batch of quotes.
 
 The screener looks for one out-of-the-money put and one out-of-the-money call
 in the same expiry and trading class. It defaults to 45 DTE within a 14-day
-window and 0.20 absolute delta within 0.08 on each leg. It uses the underlying's
-30-day IV to estimate the target-delta strikes for each expiry, then qualifies
-and quotes up to four nearby out-of-the-money strikes per side. It chooses the
-closest quoted deltas within tolerance. If IV is unavailable or the first pass
-finds no matching pair, it checks the listed out-of-the-money strikes nearest
-spot, up to 24 per side by default, reusing quotes from the first pass. Adjust the
-scan with `--dte`, `--dte-window`, `--delta`, `--delta-tolerance`, and `--strikes-per-side`.
+window and uses a model delta of 0.20 to estimate strikes from the underlying's
+30-day IV. When the live IV tick is missing, it uses the latest daily IV close.
+It starts at the expiry closest to the DTE target and qualifies the closest
+strike on each side. If a strike is unlisted for that expiry, it tries nearby
+alternatives up to four candidates per side by default. It requests quotes only
+for the selected pair. Quoted delta is informational. Adjust the scan with
+`--dte`, `--dte-window`, `--delta`, and `--strikes-per-side`.
 
 The table shows the underlying spot, each leg's IV and the underlying's
 52-week IV rank. Rank locates IBKR's current 30-day implied volatility
 between the low and high of its last 52 weeks of daily IV closes. The
-table flags when the screener uses the latest daily IV in place of a live
-IV tick. [IBKR IV history](https://www.interactivebrokers.com/support/faq/content/obtain-historical-option-implied-volatility-69655008)
+table flags when the screener uses the latest daily IV for strike selection and
+rank. [IBKR IV history](https://www.interactivebrokers.com/support/faq/content/obtain-historical-option-implied-volatility-69655008)
 
 Premium is the sum of the option midpoints multiplied by the contract
 multiplier. Estimated margin uses the published standalone U.S. stock-option

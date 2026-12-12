@@ -19,7 +19,6 @@ from ib_insync import Contract, RequestError  # noqa: E402
 
 
 DEFAULT_WATCHLIST_DIR = Path(__file__).resolve().parent / "data" / "watchlists"
-INITIAL_STRIKES_PER_SIDE = 4
 QUOTE_LABELS = {2: "frozen", 3: "delayed", 4: "frozen delayed"}
 
 
@@ -66,8 +65,8 @@ class WatchlistEntry:
 @dataclass(frozen=True)
 class OptionQuote:
     contract: Contract
-    delta: float
-    iv: float
+    delta: float | None
+    iv: float | None
     bid: float
     ask: float
     data_status: int
@@ -188,42 +187,40 @@ def stock_spot(ib, underlying, wait):
 
 def option_quote(contract, ticker):
     midpoint = check.bid_ask_mid(ticker)
+    if midpoint is None or ticker.bid <= 0:
+        return None
     greeks = check.available_greeks(ticker)
-    if midpoint is None or ticker.bid <= 0 or greeks is None:
-        return None
-    delta = float(greeks.delta)
-    if not 0 < (-delta if contract.right == "P" else delta) <= 1:
-        return None
+    delta = float(greeks.delta) if greeks is not None else None
     sources = (greeks, *(getattr(ticker, name, None) for name in ("modelGreeks", "lastGreeks", "bidGreeks", "askGreeks")))
     iv = next((float(value) for source in sources if valid_iv(value := getattr(source, "impliedVol", None))), None)
-    if iv is None:
-        return None
     return OptionQuote(contract, delta, iv, ticker.bid, ticker.ask, ticker.marketDataType)
 
 
 def quote_options(ib, contracts, wait, progress, expiry, frozen=False):
-    quotes = []
-    for start in range(0, len(contracts), check.CHAIN_QUOTE_BATCH_SIZE):
-        batch_contracts = contracts[start:start + check.CHAIN_QUOTE_BATCH_SIZE]
-        feed = "frozen option quotes" if frozen else "option quotes"
-        timeout = progress.start(f"{expiry} waiting for {feed} on {len(batch_contracts)} contracts", wait)
-        subscriptions = []
-        try:
-            for contract in batch_contracts:
-                subscriptions.append((contract, ib.reqMktData(contract, "", False, False)))
-            deadline = min(progress.deadline, time.monotonic() + timeout)
-            while True:
-                batch = [option_quote(contract, ticker) for contract, ticker in subscriptions]
-                remaining = deadline - time.monotonic()
-                if all(batch) or remaining <= 0:
-                    quotes.extend(quote for quote in batch if quote is not None)
+    feed = "frozen option quotes" if frozen else "option quotes"
+    timeout = progress.start(f"{expiry} waiting for {feed} on {len(contracts)} contracts", wait)
+    subscriptions = []
+    try:
+        for contract in contracts:
+            subscriptions.append((contract, ib.reqMktData(contract, "", False, False)))
+        deadline = min(progress.deadline, time.monotonic() + timeout)
+        greeks_deadline = None
+        while True:
+            quotes = [option_quote(contract, ticker) for contract, ticker in subscriptions]
+            now = time.monotonic()
+            if all(quotes):
+                if all(quote.delta is not None and quote.iv is not None for quote in quotes):
                     break
-                ib.sleep(min(0.25, remaining))
-        finally:
-            for contract, _ in subscriptions:
-                ib.cancelMktData(contract)
-        progress.check_time()
-    return quotes
+                if greeks_deadline is None:
+                    greeks_deadline = min(deadline, now + 0.5)
+            remaining = (greeks_deadline if greeks_deadline is not None else deadline) - now
+            if remaining <= 0:
+                break
+            ib.sleep(min(0.25, remaining))
+        return {quote.contract.right: quote for quote in quotes if quote is not None}
+    finally:
+        for contract, _ in subscriptions:
+            ib.cancelMktData(contract)
 
 
 def expiry_definitions(ib, underlying, first, last, preferred_exchange):
@@ -242,111 +239,47 @@ def expiry_definitions(ib, underlying, first, last, preferred_exchange):
     return by_expiry
 
 
-def implied_move_contracts(ib, underlying, expiry, definitions, spot, iv, dte, target_delta, limit, progress):
-    if iv is None:
-        return []
-
-    # Invert Black-Scholes delta with zero carry and use 30-day IV as a proxy for expiry IV.
-    # Rank in log-strike space so even extreme volatilities need no exponentiation.
+def implied_move_pair(ib, underlying, expiry, definitions, spot, iv, dte, target_delta, limit, progress):
+    # Invert Black-Scholes delta with zero carry, using underlying IV as a proxy for expiry IV.
     move = iv * math.sqrt(dte / 365)
     center = math.log(spot) + 0.5 * move ** 2
-    delta_offset = NormalDist().inv_cdf(target_delta) * move
-    log_targets = {"P": center + delta_offset, "C": center - delta_offset}
-    candidates = {"P": [], "C": []}
+    offset = NormalDist().inv_cdf(target_delta) * move
+    log_targets = {"P": center + offset, "C": center - offset}
+    rankings = []
     for (trading_class, multiplier), chain in definitions.items():
+        sides = {"P": [], "C": []}
         for strike in chain.strikes:
             if not math.isfinite(strike) or strike <= 0 or strike == spot:
                 continue
             right = "P" if strike < spot else "C"
-            distance = abs(math.log(strike) - log_targets[right])
-            candidates[right].append((distance, strike, trading_class, multiplier, chain.exchange))
-
-    contracts = [check.Option(underlying.symbol, expiry.strftime("%Y%m%d"), strike, right, exchange,
-                              multiplier=multiplier, currency=underlying.currency, tradingClass=trading_class)
-                 for right, strikes in candidates.items()
-                 for _, strike, trading_class, multiplier, exchange in sorted(strikes)[:limit]]
-    if not contracts:
-        return []
-    # The metadata lists are independent, so some strikes may not exist at this expiry.
-    progress.start(f"{expiry} qualifying {len(contracts)} contracts near the implied move")
-    return [contract for contract in ib.qualifyContracts(*contracts) if contract.conId]
-
-
-def candidate_contracts(ib, underlying, expiry, definitions, spot, limit, progress):
-    contracts = {}
-    for (trading_class, multiplier), chain in definitions.items():
-        exchange = chain.exchange
-        # Query one expiry and trading class so only actually listed strikes are quoted.
-        template = check.Option(underlying.symbol, expiry.strftime("%Y%m%d"), 0, "", exchange,
-                                multiplier=multiplier, currency=underlying.currency, tradingClass=trading_class)
-        progress.start(f"{expiry} looking up {trading_class} contracts")
-        for detail in ib.reqContractDetails(template):
-            contract = detail.contract
-            if (contract.conId and check.parse_expiry(contract.lastTradeDateOrContractMonth) == expiry
-                    and contract.currency == underlying.currency and contract.tradingClass == trading_class
-                    and contract.multiplier == multiplier):
-                contract.exchange = exchange
-                contracts[contract.conId] = contract
-    puts = sorted((c for c in contracts.values() if c.right == "P" and 0 < c.strike < spot),
-                  key=lambda contract: (-contract.strike, contract.conId))
-    calls = sorted((c for c in contracts.values() if c.right == "C" and c.strike > spot),
-                   key=lambda contract: (contract.strike, contract.conId))
-    return puts[:limit] + calls[:limit]
-
-
-def pair_score(pair, target_delta):
-    return (sum(abs(abs(quote.delta) - target_delta) for quote in pair),
-            sum(quote.ask - quote.bid for quote in pair),
-            pair[0].contract.conId, pair[1].contract.conId)
-
-
-def select_strangle(quotes, target_delta, tolerance):
-    groups = defaultdict(lambda: {"P": [], "C": []})
-    for quote in quotes:
-        contract = quote.contract
-        if abs(abs(quote.delta) - target_delta) <= tolerance:
-            key = (contract.lastTradeDateOrContractMonth, contract.tradingClass, contract.multiplier)
-            groups[key][contract.right].append(quote)
-    pairs = []
-    for sides in groups.values():
+            sides[right].append((abs(math.log(strike) - log_targets[right]), strike))
         if sides["P"] and sides["C"]:
-            def leg_score(quote):
-                return abs(abs(quote.delta) - target_delta), quote.ask - quote.bid, quote.contract.conId
+            sides = {right: sorted(strikes)[:limit] for right, strikes in sides.items()}
+            distance = sides["P"][0][0] + sides["C"][0][0]
+            rankings.append((distance, trading_class, multiplier, chain.exchange, sides))
 
-            pairs.append(tuple(min(sides[right], key=leg_score) for right in ("P", "C")))
-    return min(pairs, key=lambda pair: pair_score(pair, target_delta), default=None)
-
-
-def scan_expiry(ib, underlying, expiry, definitions, spot, iv, dte, args, progress):
-    live_quotes = []
-    frozen_quotes = []
-    quoted_ids = set()
-    for narrow in (True, False):
-        if narrow:
-            contracts = implied_move_contracts(ib, underlying, expiry, definitions, spot, iv, dte, args.delta,
-                                               min(INITIAL_STRIKES_PER_SIDE, args.strikes_per_side), progress)
-        else:
-            contracts = candidate_contracts(ib, underlying, expiry, definitions, spot, args.strikes_per_side, progress)
-
-        contracts = [contract for contract in contracts if contract.conId not in quoted_ids]
-        if not contracts:
-            continue
-        quoted_ids.update(contract.conId for contract in contracts)
-        live_quotes.extend(quote_options(ib, contracts, args.quote_wait, progress, expiry))
-        if not live_quotes and args.market_data_type == 4:
-            # TWS can deliver live ticks for entitled contracts in mode 4.
-            # Try the last frozen book when the live option book is empty.
-            ib.reqMarketDataType(2)
-            try:
-                frozen_quotes.extend(quote_options(ib, contracts, args.quote_wait, progress, expiry, frozen=True))
-            finally:
-                ib.reqMarketDataType(args.market_data_type)
-        quotes = live_quotes or frozen_quotes
-        progress.report(f"{expiry} received {len(quotes)} usable option quotes out of {len(quoted_ids)} contracts")
-        pair = select_strangle(quotes, args.delta, args.delta_tolerance)
-        if pair:
-            return pair, True
-    return None, bool(live_quotes or frozen_quotes)
+    for _, trading_class, multiplier, exchange, sides in sorted(rankings):
+        candidates = {
+            right: [check.Option(underlying.symbol, expiry.strftime("%Y%m%d"), strike, right, exchange,
+                                 multiplier=multiplier, currency=underlying.currency, tradingClass=trading_class)
+                    for _, strike in strikes]
+            for right, strikes in sides.items()
+        }
+        pair = {}
+        # Strike metadata can list strikes that aren't available for this expiry.
+        # Qualify the nearest candidates first and only look up alternatives for missing legs.
+        for start, stop in ((0, 1), (1, limit)):
+            contracts = [contract for right, choices in candidates.items() if right not in pair
+                         for contract in choices[start:stop]]
+            if not contracts:
+                break
+            progress.start(f"{expiry} qualifying {len(contracts)} {trading_class} contracts near the implied move")
+            for contract in ib.qualifyContracts(*contracts):
+                if contract.conId:
+                    pair.setdefault(contract.right, contract)
+            if "P" in pair and "C" in pair:
+                return pair
+    return None
 
 
 def reg_t_margin(spot, put, call):
@@ -358,7 +291,7 @@ def reg_t_margin(spot, put, call):
     return (max(put_risk, call_risk) + put.midpoint + call.midpoint) * float(put.contract.multiplier)
 
 
-def underlying_iv_rank(ib, underlying, current_iv, progress):
+def underlying_iv_history(ib, underlying, progress):
     timeout = progress.start("requesting 52-week IV history")
     start = time.monotonic()
     # Let ib_insync cancel the historical request before its outer sync wait ends.
@@ -373,14 +306,7 @@ def underlying_iv_rank(ib, underlying, current_iv, progress):
     progress.check_time()
     if not bars and time.monotonic() - start >= timeout:
         raise TimeoutError("IBKR did not return IV history")
-    closes = [float(bar.close) for bar in sorted(bars, key=lambda bar: bar.date) if valid_iv(bar.close)]
-    if not closes:
-        return None, False
-    low, high = min(closes), max(closes)
-    if high == low:
-        return None, False
-    value = closes[-1] if current_iv is None else current_iv
-    return max(0.0, min(1.0, (value - low) / (high - low))), current_iv is None
+    return [float(bar.close) for bar in sorted(bars, key=lambda bar: bar.date) if valid_iv(bar.close)]
 
 
 def scan_instrument(ib, underlying, today, args, progress):
@@ -391,47 +317,75 @@ def scan_instrument(ib, underlying, today, args, progress):
         raise ScanSkipped("IBKR returned no usable stock price")
     target = today + timedelta(days=args.dte)
     window = timedelta(days=args.dte_window)
-    progress.start("requesting the option chain")
+    progress.start("requesting option strike and expiry metadata")
     definitions = expiry_definitions(ib, underlying, max(target - window, today + timedelta(days=1)), target + window,
                                     args.exchange)
     if not definitions:
         raise ScanSkipped("no listed expiration in the DTE window")
     progress.report(f"found {len(definitions)} expirations in the DTE window")
-    best = None
-    had_quotes = False
+    daily_iv = current_iv is None
+    history = underlying_iv_history(ib, underlying, progress) if daily_iv else []
+    if daily_iv and not history:
+        raise ScanSkipped("IBKR returned no current or daily underlying IV")
+    strike_iv = history[-1] if daily_iv else current_iv
     for expiry in sorted(definitions, key=lambda expiry: (abs((expiry - target).days), expiry)):
-        distance = abs((expiry - target).days)
-        if best and distance > best[0]:
-            break
-        pair, has_quotes = scan_expiry(ib, underlying, expiry, definitions[expiry], spot, current_iv,
-                                       (expiry - today).days, args, progress)
-        had_quotes |= has_quotes
+        pair = implied_move_pair(ib, underlying, expiry, definitions[expiry], spot, strike_iv,
+                                 (expiry - today).days, args.delta, args.strikes_per_side, progress)
         if pair:
-            score = (distance, *pair_score(pair, args.delta))
-            if best is None or score < best:
-                best, selected_expiry, selected_pair = score, expiry, pair
-    if best is None:
-        progress.check_time()
-        if had_quotes:
-            raise ScanSkipped("no quoted put and call in the same expiry and delta range")
-        raise ScanSkipped("no contracts with usable bid/ask, delta and IV in the DTE window")
-    put, call = selected_pair
-    rank, uses_daily_iv = underlying_iv_rank(ib, underlying, current_iv, progress)
-    if rank is None:
-        raise ScanSkipped("insufficient IBKR IV history to calculate a 52-week rank")
-    premium = (put.midpoint + call.midpoint) * float(put.contract.multiplier)
-    margin = reg_t_margin(spot, put, call)
-    notes = sorted({QUOTE_LABELS[status] for status in (put.data_status, call.data_status, stock_data_status)
-                    if status in QUOTE_LABELS})
+            break
+    else:
+        raise ScanSkipped("no listed put and call near the implied move in the DTE window")
+
+    quotes = {}
+    try:
+        quotes = quote_options(ib, list(pair.values()), args.quote_wait, progress, expiry)
+        missing = [contract for right, contract in pair.items() if right not in quotes]
+        if missing and args.market_data_type == 4:
+            ib.reqMarketDataType(2)
+            try:
+                quotes.update(quote_options(ib, missing, args.quote_wait, progress, expiry, frozen=True))
+            finally:
+                ib.reqMarketDataType(args.market_data_type)
+    except (TimeoutError, RequestError) as exc:
+        progress.report(f"option quote request incomplete ({exc})")
+
+    if not daily_iv:
+        try:
+            history = underlying_iv_history(ib, underlying, progress)
+        except (TimeoutError, RequestError) as exc:
+            progress.report(f"IV history request incomplete ({exc})")
+    rank = "-"
+    if history:
+        low, high = min(history), max(history)
+        if high > low:
+            rank = f"{max(0.0, min(1.0, (strike_iv - low) / (high - low))):.1%}"
+
+    put, call = quotes.get("P"), quotes.get("C")
+    premium = margin = max_return = "-"
+    if put is not None and call is not None:
+        credit = (put.midpoint + call.midpoint) * float(put.contract.multiplier)
+        estimate = reg_t_margin(spot, put, call)
+        premium, margin, max_return = f"{credit:,.2f} USD", f"{estimate:,.2f} USD", f"{credit / estimate:.2%}"
+
+    statuses = {stock_data_status, *(quote.data_status for quote in quotes.values())}
+    notes = sorted(QUOTE_LABELS[status] for status in statuses if status in QUOTE_LABELS)
     if spot_note:
         notes.append(spot_note)
-    if uses_daily_iv:
-        notes.append("rank uses latest daily IV")
+    if daily_iv:
+        notes.append("strikes use latest daily IV")
+    if len(quotes) < 2:
+        notes.append("incomplete option quotes")
+
+    legs = []
+    for right in ("P", "C"):
+        quote = quotes.get(right)
+        strike = f"{pair[right].strike:g}"
+        if quote is not None and quote.delta is not None:
+            strike += f" ({quote.delta:+.3f})"
+        legs.extend((strike, f"{quote.iv:.1%}" if quote is not None and quote.iv is not None else "-"))
     return (
-        f"{spot:,.2f} USD", f"{rank:.1%}", selected_expiry.isoformat(), str((selected_expiry - today).days),
-        f"{put.contract.strike:g} ({put.delta:+.3f})", f"{put.iv:.1%}",
-        f"{call.contract.strike:g} ({call.delta:+.3f})", f"{call.iv:.1%}",
-        f"{premium:,.2f} USD", f"{margin:,.2f} USD", f"{premium / margin:.2%}", ", ".join(notes) or "-",
+        f"{spot:,.2f} USD", rank, expiry.isoformat(), str((expiry - today).days),
+        *legs, premium, margin, max_return, ", ".join(notes) or "-",
     )
 
 
@@ -460,14 +414,14 @@ def main(argv=None):
     parser.add_argument("--market-data-type", type=int, choices=(1, 2, 3, 4), default=check.DEFAULT_MARKET_DATA_TYPE)
     parser.add_argument("--dte", type=int, default=45, help="Target calendar days to expiration")
     parser.add_argument("--dte-window", type=int, default=14, help="Allowed days on either side of the target")
-    parser.add_argument("--delta", type=float, default=0.20, help="Target absolute delta per leg")
-    parser.add_argument("--delta-tolerance", type=float, default=0.08, help="Maximum absolute delta error per leg")
-    parser.add_argument("--strikes-per-side", type=int, default=24, help="Maximum OTM strikes per side in each scan pass")
+    parser.add_argument("--delta", type=float, default=0.20, help="Model delta used to place the strikes")
+    parser.add_argument("--delta-tolerance", type=float, help="Deprecated. Quoted delta is informational.")
+    parser.add_argument("--strikes-per-side", type=int, default=4, help="Nearby strikes to try per side when qualifying the pair")
     parser.add_argument("--quote-wait", type=float, default=check.DEFAULT_WAIT, help="Seconds to collect fields per quote batch")
     parser.add_argument("--ticker-timeout", type=float, default=60, help="Maximum scan time per ticker in seconds (default 60)")
     args = parser.parse_args(argv)
     if not (1 <= args.port <= 65535 and args.client_id > 0 and 0 < args.dte <= 730 and 0 <= args.dte_window <= 365
-            and 0 < args.delta < 1 and 0 <= args.delta_tolerance < 1 and args.strikes_per_side > 0
+            and 0 < args.delta < 1 and args.strikes_per_side > 0
             and math.isfinite(args.quote_wait) and args.quote_wait >= 0.5
             and math.isfinite(args.ticker_timeout) and args.ticker_timeout >= 0.5):
         parser.error("Check the port, client ID, DTE and delta targets, strike count, and wait limits (at least 0.5 seconds).")
