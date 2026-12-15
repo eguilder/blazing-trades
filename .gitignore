@@ -8,6 +8,7 @@
 # data files
 *.csv
 *.xlsx
+*.[oO][dD][sS]
 
 # Keep generated and customized rulesets local.
 /data/**/*.json
