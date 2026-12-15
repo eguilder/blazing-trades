@@ -314,9 +314,26 @@ def greeks_are_ready(greeks):
 
     return (
         greeks is not None
-        and greeks.delta is not None
-        and greeks.theta is not None
+        and isinstance(greeks.delta, (int, float))
+        and math.isfinite(greeks.delta)
+        and isinstance(greeks.theta, (int, float))
+        and math.isfinite(greeks.theta)
     )
+
+
+def request_option_tickers(items):
+    tickers = {}
+    try:
+        for item in items:
+            tickers[item["key"]] = ib.reqMktData(item["contract"], "", False, False)
+        if tickers:
+            # Quote fields used for premium can arrive after the model Greeks.
+            ib.sleep(4)
+    finally:
+        for item in items:
+            if item["key"] in tickers:
+                ib.cancelMktData(item["contract"])
+    return tickers
 
 
 def request_underlying_quotes(underlyings):
@@ -564,45 +581,44 @@ def greeks():
     if pending_by_key:
         print(f"Batch qualifying {len(pending_by_key)} uncached option contracts...")
         pending_items = list(pending_by_key.values())
-        qualified = ib.qualifyContracts(
-            *(item["contract"] for item in pending_items)
-        )
+        ib.qualifyContracts(*(item["contract"] for item in pending_items))
 
         valid_items = []
-        for index, item in enumerate(pending_items):
-            contract = qualified[index] if index < len(qualified) else None
-            if not getattr(contract, "conId", 0):
+        # Qualification updates the original objects and omits failures from
+        # its return list, so keep each contract attached to its original row.
+        for item in pending_items:
+            if not item["contract"].conId:
                 item["error"] = "Contract not found"
                 continue
-            item["contract"] = contract
             valid_items.append(item)
 
         print(f"Requesting Greeks for {len(valid_items)} contracts concurrently...")
-        tickers = {
-            item["key"]: ib.reqMktData(item["contract"], "", False, False)
-            for item in valid_items
-        }
-
-        if tickers:
-            # All subscriptions are active before waiting, so this is one
-            # shared wait instead of waiting separately per position. Keep
-            # the full wait even when model Greeks arrive early: option quote
-            # fields used for the extrinsic premium often arrive afterward.
-            for _ in range(4):
-                ib.sleep(1)
+        tickers = request_option_tickers(valid_items)
+        missing = [
+            item for item in valid_items
+            if not greeks_are_ready(tickers[item["key"]].modelGreeks)
+        ]
+        if missing:
+            print(f"Retrying {len(missing)} contracts with delayed-frozen market data...")
+            ib.reqMarketDataType(4)
+            try:
+                tickers.update(request_option_tickers(missing))
+            finally:
+                ib.reqMarketDataType(3)
 
         for item in valid_items:
             ticker = tickers[item["key"]]
             g = ticker.modelGreeks
-            if g:
-                delta = g.delta
-                theta = g.theta
-                gamma = g.gamma
-                vega = g.vega
-                implied_volatility = getattr(g, "impliedVol", None)
-                underlying_price = getattr(g, "undPrice", None)
-            else:
-                delta = theta = gamma = vega = implied_volatility = underlying_price = None
+            if not greeks_are_ready(g):
+                item["error"] = "IBKR model Greeks unavailable"
+                print(f"{item['key']}: {item['error']}")
+                continue
+            delta = g.delta
+            theta = g.theta
+            gamma = g.gamma
+            vega = g.vega
+            implied_volatility = g.impliedVol
+            underlying_price = g.undPrice
 
             premium_trace = current_premium_details(
                 ticker,
@@ -620,30 +636,20 @@ def greeks():
                     else underlying_price < item["strike"]
                 )
 
-            if delta is not None and theta is not None:
-                cache[item["key"]] = {
-                    "timestamp": time.time(),
-                    "multiplier": item["multiplier"],
-                    "premiumMultiplier": item["premiumMultiplier"],
-                    "delta": delta,
-                    "theta": theta,
-                    "gamma": gamma,
-                    "vega": vega,
-                    "impliedVolatility": implied_volatility,
-                    "underlyingPrice": underlying_price,
-                    "inTheMoney": in_the_money,
-                    "premiumPrice": premium_price,
-                    "premiumTrace": premium_trace
-                }
-            if (
-                ticker.modelGreeks is not None
-                or any(
-                    isinstance(getattr(ticker, field, None), (int, float))
-                    and math.isfinite(getattr(ticker, field))
-                    for field in ("bid", "ask", "last", "close")
-                )
-            ):
-                ib.cancelMktData(item["contract"])
+            cache[item["key"]] = {
+                "timestamp": time.time(),
+                "multiplier": item["multiplier"],
+                "premiumMultiplier": item["premiumMultiplier"],
+                "delta": delta,
+                "theta": theta,
+                "gamma": gamma,
+                "vega": vega,
+                "impliedVolatility": implied_volatility,
+                "underlyingPrice": underlying_price,
+                "inTheMoney": in_the_money,
+                "premiumPrice": premium_price,
+                "premiumTrace": premium_trace
+            }
 
     # Build responses in the same order as the submitted portfolio positions.
     for pos in positions:
