@@ -439,6 +439,30 @@ rules, and portfolio offsets can change the actual margin. Max return
 divides midpoint premium by that estimate before fees and slippage, assuming
 both legs expire worthless. [IBKR options margin formulas](https://www.interactivebrokers.com/en/trading/margin-options.php?ex=us&hm=us&pm=1&rgt=1&rsk=0&rst=101004100808)
 
+### IBKR Single-Stock Short-Strangle Screener
+
+Pass one ticker to `short_strangle_stock.py` to get the same table for any
+USD stock that TWS or IB Gateway can resolve. The command uses the watchlist
+screener's connection, market-data, and scan options.
+
+```powershell
+python short_strangle_stock.py QLYS
+python short_strangle_stock.py QLYS --ruleset data/qlys_entry.csv
+python short_strangle_stock.py QLYS --ruleset data/short_strangle_rules.json
+```
+
+Save the CSV ruleset with this header and the two entry parameters.
+
+```csv
+parameter,value
+entry_dte,37
+entry_delta,0.18
+```
+
+Without a ruleset, the command targets 45 DTE and a model delta of 0.20.
+Explicit `--dte` and `--delta` values override the corresponding ruleset values.
+The command prints the effective entry rules before connecting to IBKR.
+
 ### Panopticon Dashboard
 
 [`short_strangle_service.py`](short_strangle_service.py) serves Panopticon, a

@@ -19,6 +19,8 @@ from ib_insync import Contract, RequestError  # noqa: E402
 
 
 DEFAULT_WATCHLIST_DIR = Path(__file__).resolve().parent / "data" / "watchlists"
+DEFAULT_DTE = 45
+DEFAULT_DELTA = 0.20
 QUOTE_LABELS = {2: "frozen", 3: "delayed", 4: "frozen delayed"}
 
 
@@ -122,6 +124,19 @@ def connect(args):
     except Exception:
         ib.disconnect()
         raise
+    return ib
+
+
+def connect_with_progress(args):
+    endpoint = f"TWS or IB Gateway at {args.host}:{args.port} (client ID {args.client_id})"
+    report(f"Connecting to {endpoint}...")
+    try:
+        ib = connect(args)
+    except TimeoutError as exc:
+        raise RuntimeError(f"Timed out waiting for {endpoint}.") from exc
+    except Exception as exc:
+        raise RuntimeError(f"Could not connect to {endpoint}. {exc}") from exc
+    report("Connected.")
     return ib
 
 
@@ -399,12 +414,7 @@ def print_table(rows):
         print("  ".join(value.ljust(width) for value, width in zip(row, widths)).rstrip())
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    selection = parser.add_mutually_exclusive_group()
-    selection.add_argument("--list-watchlists", action="store_true", help="List local TWS watchlist exports")
-    selection.add_argument("--watchlist", help="Export filename, name in the watchlists directory, or full path")
-    parser.add_argument("--watchlists-dir", type=Path, default=DEFAULT_WATCHLIST_DIR, help="Directory containing TWS exports")
+def add_scan_arguments(parser):
     parser.add_argument("--host", default=check.DEFAULT_HOST)
     parser.add_argument("--port", type=int, default=check.DEFAULT_PORT)
     parser.add_argument("--client-id", type=int, default=int(os.getenv("IB_WATCHLIST_CLIENT_ID", "781")))
@@ -412,19 +422,32 @@ def main(argv=None):
     parser.add_argument("--stock-exchange", default=check.DEFAULT_STOCK_EXCHANGE)
     parser.add_argument("--currency", default=check.DEFAULT_CURRENCY, help="Currency for rows without a contract ID")
     parser.add_argument("--market-data-type", type=int, choices=(1, 2, 3, 4), default=check.DEFAULT_MARKET_DATA_TYPE)
-    parser.add_argument("--dte", type=int, default=45, help="Target calendar days to expiration")
+    parser.add_argument("--dte", type=int, default=DEFAULT_DTE, help="Target calendar days to expiration")
     parser.add_argument("--dte-window", type=int, default=14, help="Allowed days on either side of the target")
-    parser.add_argument("--delta", type=float, default=0.20, help="Model delta used to place the strikes")
+    parser.add_argument("--delta", type=float, default=DEFAULT_DELTA, help="Model delta used to place the strikes")
     parser.add_argument("--delta-tolerance", type=float, help="Deprecated. Quoted delta is informational.")
     parser.add_argument("--strikes-per-side", type=int, default=4, help="Nearby strikes to try per side when qualifying the pair")
     parser.add_argument("--quote-wait", type=float, default=check.DEFAULT_WAIT, help="Seconds to collect fields per quote batch")
     parser.add_argument("--ticker-timeout", type=float, default=60, help="Maximum scan time per ticker in seconds (default 60)")
-    args = parser.parse_args(argv)
+
+
+def validate_scan_arguments(parser, args):
     if not (1 <= args.port <= 65535 and args.client_id > 0 and 0 < args.dte <= 730 and 0 <= args.dte_window <= 365
             and 0 < args.delta < 1 and args.strikes_per_side > 0
             and math.isfinite(args.quote_wait) and args.quote_wait >= 0.5
             and math.isfinite(args.ticker_timeout) and args.ticker_timeout >= 0.5):
         parser.error("Check the port, client ID, DTE and delta targets, strike count, and wait limits (at least 0.5 seconds).")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--list-watchlists", action="store_true", help="List local TWS watchlist exports")
+    selection.add_argument("--watchlist", help="Export filename, name in the watchlists directory, or full path")
+    parser.add_argument("--watchlists-dir", type=Path, default=DEFAULT_WATCHLIST_DIR, help="Directory containing TWS exports")
+    add_scan_arguments(parser)
+    args = parser.parse_args(argv)
+    validate_scan_arguments(parser, args)
 
     try:
         directory = args.watchlists_dir.expanduser()
@@ -448,16 +471,7 @@ def main(argv=None):
             print("No AMEX entries found.")
             return 0
         report(f"{path.name} | {len(entries)} eligible watchlist entries, up to {args.ticker_timeout:g}s per ticker")
-        report(f"Connecting to TWS or IB Gateway at {args.host}:{args.port} (client ID {args.client_id})...")
-        try:
-            ib = connect(args)
-        except TimeoutError as exc:
-            raise RuntimeError(f"Timed out waiting for TWS or IB Gateway at {args.host}:{args.port} "
-                               f"(client ID {args.client_id}).") from exc
-        except Exception as exc:
-            raise RuntimeError(f"Could not connect to TWS or IB Gateway at {args.host}:{args.port} "
-                               f"(client ID {args.client_id}). {exc}") from exc
-        report("Connected.")
+        ib = connect_with_progress(args)
         try:
             today = date.today()
             rows = []
