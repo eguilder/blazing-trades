@@ -598,7 +598,9 @@ py -3 .\short_strangle_backtest.py .\data\mpwr_1d.csv --ruleset .\data\short_str
 ```
 
 The output lists estimated option fills, stock hedge entries and exits, total
-estimated P&L, and the busiest dates by ledger row count. A full roll has four
+estimated P&L, maximum daily-close drawdown, and the busiest dates by ledger row
+count. The `Qty` column uses positive quantities for buys and negative quantities
+for sells, in contracts for options and shares for stock hedges. A full roll has four
 option rows for the two buybacks and their two replacements. The terminal report's
 running P&L column reflects cumulative cash flows on closing rows. Daily bars mean fills are
 estimated at the daily close; the result is directional and comparative, not

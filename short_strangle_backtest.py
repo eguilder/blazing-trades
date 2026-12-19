@@ -545,6 +545,64 @@ def run_backtest(bars: list[Bar], args: argparse.Namespace) -> tuple[list[Trade]
     return trades, cash, messages
 
 
+def marked_pnl_curve(bars: list[Bar], trades: list[Trade], args: argparse.Namespace) -> list[float]:
+    """Mark open options and hedges daily, adding realized PnL for closed trades."""
+    events_by_day: dict[date, list[Trade]] = defaultdict(list)
+    for trade in trades:
+        events_by_day[trade.day].append(trade)
+
+    positions: dict[str, tuple[Leg, float]] = {}
+    hedge_shares = 0
+    hedge_open_cash_flow = 0.0
+    realized_pnl = 0.0
+    history: list[Bar] = []
+    curve: list[float] = []
+
+    for bar in bars:
+        history.append(bar)
+        volatility = realized_vol(history, args.vol_window) or 0.30
+        for trade in events_by_day.get(bar.day, []):
+            if trade.action == "HEDGE":
+                hedge_shares = round(-trade.cash_flow / trade.spot)
+                hedge_open_cash_flow = trade.cash_flow
+                continue
+            if trade.action == "HEDGE_EXIT":
+                realized_pnl += hedge_open_cash_flow + trade.cash_flow
+                hedge_shares = 0
+                hedge_open_cash_flow = 0.0
+                continue
+            if trade.leg not in {"P", "C"}:
+                continue
+
+            opening = trade.action == "ENTRY" or trade.note.lower().startswith("open ")
+            if opening:
+                if trade.expiry is None or trade.strike is None:
+                    continue
+                positions[trade.leg] = (Leg(trade.leg, trade.strike, trade.expiry), trade.cash_flow)
+            else:
+                open_position = positions.pop(trade.leg, None)
+                if open_position is not None:
+                    realized_pnl += open_position[1] + trade.cash_flow
+
+        unrealized_options = 0.0
+        for leg, opening_cash_flow in positions.values():
+            price, _, _ = option_value(leg, bar.close, bar.day, volatility, args)
+            unrealized_options += opening_cash_flow - price * abs(leg.quantity) * args.multiplier
+        unrealized_hedge = hedge_open_cash_flow + hedge_shares * bar.close
+        curve.append(realized_pnl + unrealized_options + unrealized_hedge)
+
+    return curve
+
+
+def max_drawdown(curve: list[float]) -> float:
+    peak = 0.0
+    drawdown = 0.0
+    for value in curve:
+        peak = max(peak, value)
+        drawdown = max(drawdown, peak - value)
+    return drawdown
+
+
 def print_report(trades: list[Trade], pnl: float, messages: list[str], bars: list[Bar], args: argparse.Namespace) -> None:
     print(f"Backtest period: {bars[0].day} to {bars[-1].day} ({len(bars)} daily bars)")
     print(f"Ruleset: {args.ruleset}")
@@ -559,15 +617,8 @@ def print_report(trades: list[Trade], pnl: float, messages: list[str], bars: lis
     print(f"Hedge: no pyramiding; close on a daily-close retracement, when an option action is triggered, or after {shared_rules.HEDGE_MAX_HOLD_DAYS} trading bars. Continued upside, or a still-threatened call at the time limit, closes the hedge and repositions the call.")
     print(f"Temporary close: delta >= {args.close_review_delta:.2f} and either a strike breach or rolling realized volatility >= baseline x {args.vol_spike_ratio:.2f}; close both legs at that bar's close, realize PnL, then allow entry on the next eligible bar.")
     print("\nTRADES")
-    columns = (
-        ("Date", 10), ("Action", 12), ("Leg", 3), ("Expiry", 10),
-        ("Strike", 8), ("Delta", 6), ("TDelta", 9), ("Price", 8),
-        ("Spot", 8), ("CashFlow", 9), ("PnL", 10),
-    )
-    header = " | ".join(label.ljust(width) for label, width in columns)
-    separator = "-+-".join("-" * width for _, width in columns)
-    print(header + " | Note")
-    print(separator + "-+-----")
+    columns = ("Date", "Action", "Qty", "Leg", "Expiry", "Strike", "Delta", "TDelta", "Price", "Spot", "CashFlow", "PnL")
+    rows = []
     running_pnl = 0.0
     for trade in trades:
         expiry = trade.expiry.isoformat() if trade.expiry else "-"
@@ -577,18 +628,27 @@ def print_report(trades: list[Trade], pnl: float, messages: list[str], bars: lis
         total_delta = f"{trade.total_delta:.3f}" if trade.total_delta is not None else "-"
         running_pnl += trade.cash_flow
         opening = trade.action in {"ENTRY", "HEDGE"} or trade.note.startswith("open")
-        values = (
-            str(trade.day), trade.action, trade.leg, expiry, strike, delta,
+        if trade.action in {"HEDGE", "HEDGE_EXIT"}:
+            quantity = round(-trade.cash_flow / trade.spot)
+        else:
+            quantity = -1 if opening else 1
+        rows.append((
+            str(trade.day), trade.action, f"{quantity:+d}", trade.leg, expiry, strike, delta,
             total_delta, price, f"{trade.spot:.2f}", f"{trade.cash_flow:.2f}",
-            f"{running_pnl:.2f}" if not opening else "",
-        )
+            f"{running_pnl:.2f}" if not opening else "", trade.note,
+        ))
+    widths = [max(map(len, column)) for column in zip(columns, *rows)]
+    print(" | ".join(label.ljust(width) for label, width in zip(columns, widths)) + " | Note")
+    print("-+-".join("-" * width for width in widths) + "-+-----")
+    for row in rows:
         rendered = " | ".join(
-            value.ljust(width) if index < 4 else value.rjust(width)
-            for index, (value, (_, width)) in enumerate(zip(values, columns))
+            value.ljust(width) if label in {"Date", "Action", "Leg", "Expiry"} else value.rjust(width)
+            for label, width, value in zip(columns, widths, row)
         )
-        print(rendered + " | " + trade.note)
+        print(rendered + " | " + row[-1])
     print("\nSUMMARY")
     print(f"Estimated P&L: {format_money(pnl)}")
+    print(f"Max Drawdown: {format_money(max_drawdown(marked_pnl_curve(bars, trades, args)))}")
     print(f"Trade cash-flow rows: {len(trades)}")
     busiest = active_day_summary(trades)
     print("\nMOST ACTIVE DAYS (non-exit ledger action rows)")

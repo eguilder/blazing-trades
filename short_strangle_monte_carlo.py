@@ -16,12 +16,12 @@ import json
 import math
 import random
 import tempfile
-from collections import defaultdict
 from pathlib import Path
 from types import SimpleNamespace
 
 import short_strangle_backtest as backtest
 import short_strangle_rules as shared_rules
+from short_strangle_backtest import marked_pnl_curve, max_drawdown
 
 DEFAULT_COST_PER_TRADE = 100.0
 
@@ -241,67 +241,6 @@ def build_args(csv_path: Path, ruleset_path: Path, parameters: dict) -> SimpleNa
         multiplier=int(parameters["contract_multiplier"]),
         shares_per_contract=int(parameters["shares_per_contract"]),
     )
-
-
-def marked_pnl_curve(bars: list[backtest.Bar], trades: list[backtest.Trade], args: SimpleNamespace) -> list[float]:
-    """Mark open options and hedges daily, adding realized PnL for closed trades."""
-    events_by_day: dict = defaultdict(list)
-    for trade in trades:
-        events_by_day[trade.day].append(trade)
-
-    positions: dict[str, tuple[backtest.Leg, float]] = {}
-    hedge_shares = 0
-    hedge_open_cash_flow = 0.0
-    realized_pnl = 0.0
-    history: list[backtest.Bar] = []
-    curve: list[float] = []
-
-    for bar in bars:
-        history.append(bar)
-        volatility = backtest.realized_vol(history, args.vol_window) or 0.30
-        for trade in events_by_day.get(bar.day, ()):
-            if trade.action == "HEDGE":
-                hedge_shares = int(round(-trade.cash_flow / trade.spot))
-                hedge_open_cash_flow = trade.cash_flow
-                continue
-            if trade.action == "HEDGE_EXIT":
-                realized_pnl += hedge_open_cash_flow + trade.cash_flow
-                hedge_shares = 0
-                hedge_open_cash_flow = 0.0
-                continue
-            if trade.leg not in {"P", "C"}:
-                continue
-
-            opening = trade.action == "ENTRY" or trade.note.lower().startswith("open ")
-            if opening:
-                if trade.expiry is None or trade.strike is None:
-                    continue
-                positions[trade.leg] = (
-                    backtest.Leg(trade.leg, trade.strike, trade.expiry),
-                    trade.cash_flow,
-                )
-            else:
-                open_position = positions.pop(trade.leg, None)
-                if open_position is not None:
-                    realized_pnl += open_position[1] + trade.cash_flow
-
-        unrealized_options = 0.0
-        for leg, opening_cash_flow in positions.values():
-            price, _, _ = backtest.option_value(leg, bar.close, bar.day, volatility, args)
-            unrealized_options += opening_cash_flow - price * abs(leg.quantity) * args.multiplier
-        unrealized_hedge = hedge_open_cash_flow + hedge_shares * bar.close
-        curve.append(realized_pnl + unrealized_options + unrealized_hedge)
-
-    return curve
-
-
-def max_drawdown(curve: list[float]) -> float:
-    peak = 0.0
-    drawdown = 0.0
-    for value in curve:
-        peak = max(peak, value)
-        drawdown = max(drawdown, peak - value)
-    return drawdown
 
 
 def evaluate(

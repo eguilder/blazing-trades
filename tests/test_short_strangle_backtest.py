@@ -1,8 +1,10 @@
+import io
 import unittest
+from contextlib import redirect_stdout
 from datetime import date, timedelta
 from types import SimpleNamespace
 
-from short_strangle_backtest import Leg, Trade, active_day_summary, bs_values, choose_strike, combo_delta, option_value
+from short_strangle_backtest import Bar, Leg, Trade, active_day_summary, bs_values, choose_strike, combo_delta, option_value, print_report
 
 
 class BacktestModelTests(unittest.TestCase):
@@ -45,6 +47,32 @@ class BacktestModelTests(unittest.TestCase):
         self.assertEqual(result[0][0], day)
         self.assertEqual(result[0][1], 2)
         self.assertEqual(result[0][2], {"REPOSITION": 2})
+
+    def test_trade_report_aligns_signed_quantities_and_shows_daily_drawdown(self):
+        day = date(2026, 1, 2)
+        bars = [Bar(day + timedelta(days=i), close, close, close, close) for i, close in enumerate((100, 90, 95))]
+        expiry = day + timedelta(days=45)
+        trades = [
+            Trade(day, "ENTRY", "P", expiry, 90, 0.2, 0, 100, 0, "entry"),
+            Trade(day, "REPOSITION", "P", expiry, 90, 0.2, 0, 100, 0, "close old put"),
+            Trade(day, "HEDGE", "STOCK", None, None, None, 100, 100, -1_234_500, "buy shares"),
+            Trade(bars[-1].day, "HEDGE_EXIT", "STOCK", None, None, None, 95, 95, 1_172_775, "sell shares"),
+        ]
+        args = SimpleNamespace(ruleset="rules.json", entry_dte=45, entry_delta=0.25, replacement_delta=0.20,
+                               alert_delta=0.25, threat_delta=0.35, close_review_delta=0.55,
+                               vol_spike_ratio=1.25, vol_window=20)
+        with redirect_stdout(io.StringIO()) as output:
+            print_report(trades, -61_725, [], bars, args)
+
+        table, summary = output.getvalue().split("\nTRADES\n", 1)[1].split("\nSUMMARY\n", 1)
+        header, separator, *rows = table.strip().splitlines()
+        self.assertEqual([cell.strip() for cell in header.split("|")][1:4], ["Action", "Qty", "Leg"])
+        dividers = [i for i, char in enumerate(header) if char == "|"]
+        self.assertEqual([i for i, char in enumerate(separator) if char == "+"], dividers)
+        self.assertEqual([row.split("|")[2].strip() for row in rows], ["-1", "+1", "+12345", "-12345"])
+        for row in rows:
+            self.assertEqual([i for i, char in enumerate(row) if char == "|"], dividers)
+        self.assertIn("Max Drawdown: 123,450.00", summary)
 
 
 if __name__ == "__main__":
