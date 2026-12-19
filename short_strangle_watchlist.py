@@ -13,6 +13,8 @@ from datetime import date, timedelta
 from pathlib import Path
 from statistics import NormalDist
 
+import short_strangle_rules as rules
+
 # The spot-check module sets up the event loop needed when ib_insync imports on Python 3.14.
 import short_strangle_spot_check as check
 from ib_insync import Contract, RequestError  # noqa: E402
@@ -96,8 +98,13 @@ def select_watchlist(selection, exports):
 
 def read_watchlist(path):
     with path.open(encoding="utf-8-sig", newline="") as stream:
+        first_delimited_line = next(
+            (line for line in stream if not line.lstrip().startswith("#") and ("," in line or ";" in line)), ""
+        )
+        delimiter = ";" if ";" in first_delimited_line.partition(",")[0] else ","
+        stream.seek(0)
         entries = []
-        for row in csv.reader(stream):
+        for row in csv.reader(stream, delimiter=delimiter):
             fields = [field.strip() for field in row]
             while fields and not fields[-1]:
                 fields.pop()
@@ -167,6 +174,16 @@ def resolve_underlying(ib, entry, args):
     return underlying
 
 
+def resolve_stock(ib, entry, args, progress):
+    progress.start("resolving stock contract")
+    underlying = resolve_underlying(ib, entry, args)
+    if underlying is None:
+        raise ScanSkipped("no unique stock contract found in TWS")
+    if underlying.currency != "USD":
+        raise ScanSkipped("the margin estimate requires a USD stock contract")
+    return underlying
+
+
 def valid_iv(value):
     return check.valid_number(value) and 0 < float(value) < 1e100
 
@@ -180,7 +197,7 @@ def stock_spot(ib, underlying, wait):
         while True:
             now = time.monotonic()
             iv = getattr(ticker, "impliedVolatility", None)
-            iv = float(iv) if valid_iv(iv) else None
+            iv = float(str(iv)) if iv is not None and valid_iv(iv) else None
             midpoint = check.bid_ask_mid(ticker)
             if midpoint is not None and midpoint > 0:
                 if iv is not None or now >= iv_deadline:
@@ -205,10 +222,12 @@ def option_quote(contract, ticker):
     if midpoint is None or ticker.bid <= 0:
         return None
     greeks = check.available_greeks(ticker)
-    delta = float(greeks.delta) if greeks is not None else None
+    delta = getattr(greeks, "delta", None)
     sources = (greeks, *(getattr(ticker, name, None) for name in ("modelGreeks", "lastGreeks", "bidGreeks", "askGreeks")))
-    iv = next((float(value) for source in sources if valid_iv(value := getattr(source, "impliedVol", None))), None)
-    return OptionQuote(contract, delta, iv, ticker.bid, ticker.ask, ticker.marketDataType)
+    iv = next((float(value) for source in sources
+               if (value := getattr(source, "impliedVol", None)) is not None and valid_iv(value)), None)
+    return OptionQuote(contract, float(delta) if delta is not None else None, iv,
+                       ticker.bid, ticker.ask, ticker.marketDataType)
 
 
 def quote_options(ib, contracts, wait, progress, expiry, frozen=False):
@@ -221,9 +240,10 @@ def quote_options(ib, contracts, wait, progress, expiry, frozen=False):
         deadline = min(progress.deadline, time.monotonic() + timeout)
         greeks_deadline = None
         while True:
-            quotes = [option_quote(contract, ticker) for contract, ticker in subscriptions]
+            quotes = [quote for contract, ticker in subscriptions
+                      if (quote := option_quote(contract, ticker)) is not None]
             now = time.monotonic()
-            if all(quotes):
+            if len(quotes) == len(subscriptions):
                 if all(quote.delta is not None and quote.iv is not None for quote in quotes):
                     break
                 if greeks_deadline is None:
@@ -232,7 +252,7 @@ def quote_options(ib, contracts, wait, progress, expiry, frozen=False):
             if remaining <= 0:
                 break
             ib.sleep(min(0.25, remaining))
-        return {quote.contract.right: quote for quote in quotes if quote is not None}
+        return {quote.contract.right: quote for quote in quotes}
     finally:
         for contract, _ in subscriptions:
             ib.cancelMktData(contract)
@@ -404,6 +424,20 @@ def scan_instrument(ib, underlying, today, args, progress):
     )
 
 
+def print_rules(subject, args, *, ruleset):
+    min_dte = max(1, args.dte - args.dte_window)
+    max_dte = args.dte + args.dte_window
+    check.print_block("RULES", [
+        f"Short-strangle entry scan for {subject}",
+        f"Ruleset: {ruleset}",
+        f"Expiration: target {args.dte} DTE, trying the closest listed expiry first within {min_dte}-{max_dte} DTE",
+        "Pair: one out-of-the-money put and call sharing an expiry and trading class",
+        f"Strikes: target |delta| {args.delta:g} using 30-day underlying IV, with the latest daily IV as a fallback",
+        f"Strike qualification: try up to {args.strikes_per_side} nearby strikes per side",
+    ])
+    sys.stdout.flush()
+
+
 def print_table(rows):
     header = ("Ticker", "Spot", "IV rank (52w)", "Expiry", "DTE", "Put strike (delta)", "Put IV", "Call strike (delta)", "Call IV",
               "Mid premium", "Est. margin", "Max return", "Notes")
@@ -414,7 +448,52 @@ def print_table(rows):
         print("  ".join(value.ljust(width) for value, width in zip(row, widths)).rstrip())
 
 
-def add_scan_arguments(parser):
+def load_entry_targets(path):
+    label = str(path)
+    if path.suffix.lower() == ".json":
+        ruleset = rules.load_ruleset(path)
+        parameters = ruleset["parameters"]
+        if name := ruleset.get("name"):
+            label = f"{name} ({path})"
+    else:
+        with path.open(encoding="utf-8-sig", newline="") as stream:
+            reader = csv.DictReader(stream, strict=True)
+            if reader.fieldnames != ["parameter", "value"]:
+                raise ValueError(f"Ruleset {path} must have a parameter,value header.")
+            parameters = {}
+            for row in reader:
+                name = row["parameter"].strip()
+                value = row["value"]
+                if not name or value is None or None in row:
+                    raise ValueError(f"Ruleset {path} has an invalid row at line {reader.line_num}.")
+                if name in parameters:
+                    raise ValueError(f"Ruleset {path} repeats {name}.")
+                parameters[name] = value.strip()
+
+    try:
+        dte = float(parameters["entry_dte"])
+        delta = float(parameters["entry_delta"])
+    except (KeyError, ValueError) as exc:
+        raise ValueError(f"Ruleset {path} must contain numeric entry_dte and entry_delta values.") from exc
+    if not dte.is_integer():
+        raise ValueError(f"Ruleset {path} entry_dte must be a whole number.")
+    return int(dte), delta, label
+
+
+def apply_entry_targets(args):
+    dte, delta, label = DEFAULT_DTE, DEFAULT_DELTA, "built-in defaults"
+    if args.ruleset is not None:
+        dte, delta, label = load_entry_targets(args.ruleset.expanduser())
+    if args.dte is None:
+        args.dte = dte
+    if args.delta is None:
+        args.delta = delta
+    return label
+
+
+def add_scan_arguments(parser, *, default_ruleset=None):
+    parser.add_argument("--ruleset", type=Path, default=default_ruleset,
+                        help="CSV or JSON ruleset supplying the entry DTE and delta")
     parser.add_argument("--host", default=check.DEFAULT_HOST)
     parser.add_argument("--port", type=int, default=check.DEFAULT_PORT)
     parser.add_argument("--client-id", type=int, default=int(os.getenv("IB_WATCHLIST_CLIENT_ID", "781")))
@@ -422,9 +501,10 @@ def add_scan_arguments(parser):
     parser.add_argument("--stock-exchange", default=check.DEFAULT_STOCK_EXCHANGE)
     parser.add_argument("--currency", default=check.DEFAULT_CURRENCY, help="Currency for rows without a contract ID")
     parser.add_argument("--market-data-type", type=int, choices=(1, 2, 3, 4), default=check.DEFAULT_MARKET_DATA_TYPE)
-    parser.add_argument("--dte", type=int, default=DEFAULT_DTE, help="Target calendar days to expiration")
-    parser.add_argument("--dte-window", type=int, default=14, help="Allowed days on either side of the target")
-    parser.add_argument("--delta", type=float, default=DEFAULT_DELTA, help="Model delta used to place the strikes")
+    parser.add_argument("--dte", type=int, help="Target calendar days to expiration")
+    parser.add_argument("--dte-window", type=int, default=14,
+                        help="Allowed days on either side of the target (default %(default)s)")
+    parser.add_argument("--delta", type=float, help="Model delta used to place the strikes")
     parser.add_argument("--delta-tolerance", type=float, help="Deprecated. Quoted delta is informational.")
     parser.add_argument("--strikes-per-side", type=int, default=4, help="Nearby strikes to try per side when qualifying the pair")
     parser.add_argument("--quote-wait", type=float, default=check.DEFAULT_WAIT, help="Seconds to collect fields per quote batch")
@@ -445,9 +525,9 @@ def main(argv=None):
     selection.add_argument("--list-watchlists", action="store_true", help="List local TWS watchlist exports")
     selection.add_argument("--watchlist", help="Export filename, name in the watchlists directory, or full path")
     parser.add_argument("--watchlists-dir", type=Path, default=DEFAULT_WATCHLIST_DIR, help="Directory containing TWS exports")
-    add_scan_arguments(parser)
+    add_scan_arguments(parser, default_ruleset=rules.DEFAULT_RULESET_PATH)
+    parser.set_defaults(dte_window=18)
     args = parser.parse_args(argv)
-    validate_scan_arguments(parser, args)
 
     try:
         directory = args.watchlists_dir.expanduser()
@@ -465,11 +545,13 @@ def main(argv=None):
         entries = read_watchlist(path)
         if not entries:
             raise ValueError(f"No ticker rows found in {path}. Use a TWS .csv or .txt export.")
-        entries = [entry for entry in entries if not entry.exchange or
-                   "AMEX" in entry.exchange.upper().replace(":", "/").split("/")]
+        entries = [entry for entry in entries if entry.conid or entry.sec_type == "STK"]
         if not entries:
-            print("No AMEX entries found.")
+            print("No stock entries found.")
             return 0
+        ruleset_label = apply_entry_targets(args)
+        validate_scan_arguments(parser, args)
+        print_rules(f"watchlist {path.stem}", args, ruleset=ruleset_label)
         report(f"{path.name} | {len(entries)} eligible watchlist entries, up to {args.ticker_timeout:g}s per ticker")
         ib = connect_with_progress(args)
         try:
@@ -479,15 +561,8 @@ def main(argv=None):
             for entry in entries:
                 progress = TickerScan(ib, entry.symbol, args.ticker_timeout)
                 try:
-                    progress.start("resolving stock contract")
-                    underlying = resolve_underlying(ib, entry, args)
-                    if underlying is None:
-                        raise ScanSkipped("no unique stock contract found in TWS")
-                    if underlying.currency != "USD":
-                        raise ScanSkipped("the margin estimate requires a USD stock contract")
+                    underlying = resolve_stock(ib, entry, args, progress)
                     if underlying.conId in seen:
-                        continue
-                    if not entry.exchange and underlying.primaryExchange != "AMEX":
                         continue
                     seen.add(underlying.conId)
                     values = scan_instrument(ib, underlying, today, args, progress)
@@ -502,14 +577,14 @@ def main(argv=None):
                     progress.report(f"{progress.step} failed: {exc}; skipped")
         finally:
             ib.disconnect()
-        print(f"\n{path.stem} | AMEX | One short contract per leg | {today.isoformat()}\n")
+        print(f"\n{path.stem} | One short contract per leg | {today.isoformat()}\n")
         if rows:
             print_table(rows)
             print("\nMax return = midpoint premium / estimated standalone Reg T margin, before fees and slippage.")
         else:
-            print("No complete AMEX strangles found.")
+            print("No short strangles found.")
         return 0
-    except (ValueError, RuntimeError, OSError, EOFError) as exc:
+    except (ValueError, RuntimeError, OSError, EOFError, csv.Error) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 

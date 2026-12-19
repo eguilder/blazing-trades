@@ -38,6 +38,27 @@ class WatchlistScannerTests(unittest.TestCase):
             path.write_text("Ticker,\nDUOT,\nOMF\nOWL\nSTWD\nDUOT\n", encoding="utf-8-sig")
             self.assertEqual([entry.symbol for entry in scanner.read_watchlist(path)], ["DUOT", "OMF", "OWL", "STWD"])
 
+    def test_ruleset_supplies_entry_targets_unless_overridden(self):
+        with TemporaryDirectory() as directory:
+            export = Path(directory) / "watchlist.csv"
+            export.write_text("QLYS\n", encoding="utf-8")
+            ruleset = Path(directory) / "entry.csv"
+            ruleset.write_text("parameter,value\nentry_dte,37\nentry_delta,0.18\n", encoding="utf-8")
+            for flags, filename, targets in (
+                ([], "short_strangle_rules.json", (45, 0.25)),
+                (["--ruleset", str(ruleset)], "entry.csv", (37, 0.18)),
+                (["--ruleset", str(ruleset), "--delta", "0.22"], "entry.csv", (37, 0.22)),
+            ):
+                with (self.subTest(flags=flags), redirect_stdout(io.StringIO()) as output,
+                      redirect_stderr(io.StringIO()),
+                      patch.object(scanner, "connect_with_progress", side_effect=RuntimeError("stop before IBKR")) as connect):
+                    self.assertEqual(scanner.main(["--watchlist", str(export), *flags]), 1)
+                    args = connect.call_args.args[0]
+                    self.assertEqual((args.dte, args.delta), targets)
+                    self.assertEqual(args.dte_window, 18)
+                    self.assertIn(f"{targets[0] - 18}-{targets[0] + 18} DTE", output.getvalue())
+                    self.assertIn(filename, output.getvalue())
+
     def test_implied_move_scan_reports_two_strikes_even_without_option_quotes(self):
         ib = MagicMock()
         stock = scanner.check.Stock("EXAMPLE", "SMART", "USD", conId=1)
@@ -118,9 +139,9 @@ class WatchlistScannerTests(unittest.TestCase):
         stdout, stderr = io.StringIO(), io.StringIO()
         with TemporaryDirectory() as directory:
             export = Path(directory) / "Liquid.csv"
-            export.write_text("COLUMN,0\nDES,TIMEOUT,STK,SMART/AMEX\nDES,EXAMPLE,STK,SMART/AMEX,,,,,\n"
-                              "DES,EXAMPLE,STK,SMART/AMEX,,,,,\nDES,OTHER,STK,SMART/NYSE\n"
-                              "DES,INDEX,IND,SMART/AMEX\n", encoding="utf-8")
+            export.write_text("\n# TWS export\nCOLUMN;0;;\nDES;TIMEOUT;STK;SMART/AMEX\n"
+                              "DES;EXAMPLE;STK;SMART/NASDAQ;;;;;\nDES;EXAMPLE;STK;SMART/NASDAQ;;;;;\n"
+                              "DES;INDEX;IND;SMART/AMEX\n", encoding="utf-8-sig")
             with (
                 patch.object(scanner.check, "IB", return_value=ib),
                 patch.object(scanner, "date", FixedDate),
@@ -130,7 +151,7 @@ class WatchlistScannerTests(unittest.TestCase):
             ):
                 result = scanner.main(["--watchlists-dir", directory, "--watchlist", "liquid",
                                        "--host", "127.0.0.1", "--port", "7497", "--client-id", "901",
-                                       "--market-data-type", "4"])
+                                       "--market-data-type", "4", "--dte", "43", "--dte-window", "12", "--delta", "0.22"])
                 self.assertEqual(result, 0, stderr.getvalue())
         ib.connect.assert_called_once_with("127.0.0.1", 7497, clientId=901, timeout=8, readonly=True)
         self.assertEqual(ib.reqMarketDataType.call_args_list, [mock_call(4), mock_call(2), mock_call(4)])
@@ -145,6 +166,11 @@ class WatchlistScannerTests(unittest.TestCase):
         ib.disconnect.assert_called_once()
         self.assertEqual([call.args[0].conId for call in ib.cancelMktData.call_args_list], [1, 2, 3, 2, 3])
         output = stdout.getvalue()
+        self.assertLess(output.index("RULES"), output.index("IV rank (52w)"))
+        self.assertIn("Ruleset: Short Strangle Strategy", output)
+        self.assertIn("target 43 DTE", output)
+        self.assertIn("31-55 DTE", output)
+        self.assertIn("target |delta| 0.22", output)
         self.assertIn("2026-02-15", output)
         self.assertIn("90 (-0.340)", output)
         self.assertIn("115 (+0.190)", output)
@@ -157,7 +183,6 @@ class WatchlistScannerTests(unittest.TestCase):
         self.assertIn("1,200.00 USD", output)
         self.assertIn("16.67%", output)
         self.assertIn("frozen", output)
-        self.assertNotIn("OTHER", output)
         self.assertNotIn("INDEX", output)
         self.assertNotIn("TIMEOUT", output)
         progress = stderr.getvalue()

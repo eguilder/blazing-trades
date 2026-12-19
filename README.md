@@ -395,15 +395,15 @@ In TWS, open the desired watchlist and select **Import/Export** and then
 `data/watchlists/` to select it by name, or pass its full path.
 [IBKR watchlist export instructions](https://www.interactivebrokers.com/support/faq/content/34485530)
 
-A ticker-only file with one symbol per row also works. The screener keeps
-exports marked `AMEX` or `SMART/AMEX` and plain tickers with an AMEX
-primary listing in TWS. It looks up the option chain using the resolved
-contract ID and shows only complete strangles.
+The screener accepts comma- or semicolon-delimited TWS exports and ticker-only
+files with one symbol per row. It screens USD stocks across exchanges and looks
+up the option chain using each resolved contract ID.
 
 ```powershell
 python short_strangle_watchlist.py --list-watchlists
 python short_strangle_watchlist.py --watchlist "My Watchlist"
 python short_strangle_watchlist.py --watchlist "C:\path\to\My Watchlist.csv"
+python short_strangle_watchlist.py --watchlist volscan --ruleset data/short_strangle_rules.json
 ```
 
 Run without a watchlist argument to choose from the exported lists. IBKR needs
@@ -417,14 +417,18 @@ to the next ticker after a request timeout or when a ticker reaches its
 to adjust the wait for each batch of quotes.
 
 The screener looks for one out-of-the-money put and one out-of-the-money call
-in the same expiry and trading class. It defaults to 45 DTE within a 14-day
-window and uses a model delta of 0.20 to estimate strikes from the underlying's
-30-day IV. When the live IV tick is missing, it uses the latest daily IV close.
+in the same expiry and trading class. It loads the entry DTE and model delta
+from `data/short_strangle_rules.json` by default (45 DTE and 0.25 delta).
+Use `--ruleset` to select another JSON or a `parameter,value` CSV ruleset.
+The screener defaults to an 18-day window on either side of the DTE target
+(27–63 DTE at the default target). Adjust it with `--dte-window`. It estimates
+strikes from the underlying's 30-day IV, falling back to the latest daily IV close.
 It starts at the expiry closest to the DTE target and qualifies the closest
 strike on each side. If a strike is unlisted for that expiry, it tries nearby
 alternatives up to four candidates per side by default. It requests quotes only
-for the selected pair. Quoted delta is informational. Adjust the scan with
-`--dte`, `--dte-window`, `--delta`, and `--strikes-per-side`.
+for the selected pair. Quoted delta is informational. Explicit `--dte` and
+`--delta` values override the ruleset. The ruleset and effective settings
+apply to every ticker and appear in the `RULES` block before connecting to IBKR.
 
 The table shows the underlying spot, each leg's IV and the underlying's
 52-week IV rank. Rank locates IBKR's current 30-day implied volatility
