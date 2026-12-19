@@ -392,10 +392,11 @@ def run_backtest(bars: list[Bar], args: argparse.Namespace) -> tuple[list[Trade]
         # to option risk management instead of adding more stock.
         hedge_exited = False
         if hedge_shares:
-            hedge_age = bar_index - hedge_entry_bar
+            hedge_age = bar_index - hedge_entry_bar if hedge_entry_bar is not None else 0
             retraced = hedge_peak_price is not None and bar.close < hedge_peak_price
             continued_divergence = (
                 not retraced
+                and hedge_entry_price is not None
                 and bar.close > hedge_entry_price
                 and abs_call >= args.alert_delta
             )
@@ -438,7 +439,10 @@ def run_backtest(bars: list[Bar], args: argparse.Namespace) -> tuple[list[Trade]
                         "close the hedge and reposition the call"
                     )
             else:
-                hedge_peak_price = max(hedge_peak_price, bar.close)
+                if hedge_peak_price is None:
+                    hedge_peak_price = bar.close
+                else:
+                    hedge_peak_price = max(hedge_peak_price, bar.close)
 
         if action == "TEMPORARY_CLOSE_REVIEW":
             note = f"temporary close after review trigger: {reason}"
