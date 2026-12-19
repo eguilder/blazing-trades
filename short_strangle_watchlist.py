@@ -326,15 +326,15 @@ def reg_t_margin(spot, put, call):
     return (max(put_risk, call_risk) + put.midpoint + call.midpoint) * float(put.contract.multiplier)
 
 
-def underlying_iv_history(ib, underlying, progress):
-    timeout = progress.start("requesting 52-week IV history")
+def underlying_iv_history(ib, underlying, progress, duration="30 D"):
+    timeout = progress.start(f"requesting IV history ({duration})")
     start = time.monotonic()
     # Let ib_insync cancel the historical request before its outer sync wait ends.
     ib.RequestTimeout = timeout + 1
     raise_request_errors = ib.RaiseRequestErrors
     ib.RaiseRequestErrors = True
     try:
-        bars = ib.reqHistoricalData(underlying, endDateTime="", durationStr="52 W", barSizeSetting="1 day",
+        bars = ib.reqHistoricalData(underlying, endDateTime="", durationStr=duration, barSizeSetting="1 day",
                                    whatToShow="OPTION_IMPLIED_VOLATILITY", useRTH=True, timeout=timeout)
     finally:
         ib.RaiseRequestErrors = raise_request_errors
@@ -344,7 +344,7 @@ def underlying_iv_history(ib, underlying, progress):
     return [float(bar.close) for bar in sorted(bars, key=lambda bar: bar.date) if valid_iv(bar.close)]
 
 
-def scan_instrument(ib, underlying, today, args, progress):
+def scan_instrument(ib, underlying, today, args, progress, *, iv_history_duration="30 D"):
     wait = progress.start("waiting for stock spot and 30-day IV", args.quote_wait)
     spot, stock_data_status, spot_note, current_iv = stock_spot(ib, underlying, wait)
     progress.check_time()
@@ -359,7 +359,7 @@ def scan_instrument(ib, underlying, today, args, progress):
         raise ScanSkipped("no listed expiration in the DTE window")
     progress.report(f"found {len(definitions)} expirations in the DTE window")
     daily_iv = current_iv is None
-    history = underlying_iv_history(ib, underlying, progress) if daily_iv else []
+    history = underlying_iv_history(ib, underlying, progress, iv_history_duration) if daily_iv else []
     if daily_iv and not history:
         raise ScanSkipped("IBKR returned no current or daily underlying IV")
     strike_iv = history[-1] if daily_iv else current_iv
@@ -386,7 +386,7 @@ def scan_instrument(ib, underlying, today, args, progress):
 
     if not daily_iv:
         try:
-            history = underlying_iv_history(ib, underlying, progress)
+            history = underlying_iv_history(ib, underlying, progress, iv_history_duration)
         except (TimeoutError, RequestError) as exc:
             progress.report(f"IV history request incomplete ({exc})")
     rank = "-"
@@ -438,8 +438,8 @@ def print_rules(subject, args, *, ruleset):
     sys.stdout.flush()
 
 
-def print_table(rows):
-    header = ("Ticker", "Spot", "IV rank (52w)", "Expiry", "DTE", "Put strike (delta)", "Put IV", "Call strike (delta)", "Call IV",
+def print_table(rows, *, iv_rank_label="IV Rank 30d"):
+    header = ("Ticker", "Spot", iv_rank_label, "Expiry", "DTE", "Put strike (delta)", "Put IV", "Call strike (delta)", "Call IV",
               "Mid premium", "Est. margin", "Max return", "Notes")
     widths = [max(map(len, column)) for column in zip(header, *rows)]
     print("  ".join(value.ljust(width) for value, width in zip(header, widths)).rstrip())

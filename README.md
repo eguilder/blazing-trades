@@ -430,11 +430,11 @@ for the selected pair. Quoted delta is informational. Explicit `--dte` and
 `--delta` values override the ruleset. The ruleset and effective settings
 apply to every ticker and appear in the `RULES` block before connecting to IBKR.
 
-The table shows the underlying spot, each leg's IV and the underlying's
-52-week IV rank. Rank locates IBKR's current 30-day implied volatility
-between the low and high of its last 52 weeks of daily IV closes. The
-table flags when the screener uses the latest daily IV for strike selection and
-rank. [IBKR IV history](https://www.interactivebrokers.com/support/faq/content/obtain-historical-option-implied-volatility-69655008)
+The table shows the underlying spot, each leg's IV and `IV Rank 30d`. The rank
+compares current underlying IV with the low and high of its daily IV closes
+over the past 30 calendar days. The screener uses the latest daily IV when
+current IV is unavailable and shows `-` when it cannot calculate a rank.
+[IBKR IV history](https://www.interactivebrokers.com/support/faq/content/obtain-historical-option-implied-volatility-69655008)
 
 Premium is the sum of the option midpoints multiplied by the contract
 multiplier. Estimated margin uses the published standalone U.S. stock-option
@@ -611,7 +611,10 @@ delta above 28 DTE with no upper limit, and rolls at 20 DTE or less when
 a leg reaches the 0.25 alert delta. It also includes early-reposition, hedge,
 low-delta, and temporary-close-review conditions shared with the live spot
 check. The text-mode backtester loads the default ruleset automatically; command-line
-options can override supported defaults for individual runs. The final daily
+options can override supported defaults for individual runs. Use `--start`
+and `--end` to test a shorter period. If the selected period is shorter than the
+configured volatility warm-up, the backtester uses earlier closes from the same
+CSV and places trades only within the selected dates. The final daily
 bar is reserved for closing positions. A stock hedge cannot be increased while
 open. The backtester exits it on a daily-close retracement from its post-entry
 high, before an option roll/reposition/close, or after the configured maximum

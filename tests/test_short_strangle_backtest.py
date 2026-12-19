@@ -4,7 +4,10 @@ from contextlib import redirect_stdout
 from datetime import date, timedelta
 from types import SimpleNamespace
 
-from short_strangle_backtest import Bar, Leg, Trade, active_day_summary, bs_values, choose_strike, combo_delta, option_value, print_report
+from short_strangle_backtest import (
+    Bar, Leg, Trade, active_day_summary, bs_values, choose_strike, combo_delta, option_value, print_report,
+    marked_pnl_curve, run_backtest, select_period, volatility_warmup,
+)
 
 
 class BacktestModelTests(unittest.TestCase):
@@ -73,6 +76,28 @@ class BacktestModelTests(unittest.TestCase):
         for row in rows:
             self.assertEqual([i for i, char in enumerate(row) if char == "|"], dividers)
         self.assertIn("Max Drawdown: 123,450.00", summary)
+
+    def test_short_period_warms_up_with_configured_volatility_window(self):
+        first_day = date(2026, 5, 1)
+        closes = [100 + i % 3 for i in range(57)]
+        bars = [Bar(first_day + timedelta(days=i), close, close, close, close) for i, close in enumerate(closes)]
+        args = SimpleNamespace(start=str(bars[-2].day), end=None, vol_window=50, vol_baseline_window=215,
+                               vol_spike_ratio=1.84, entry_dte=37, entry_delta=0.22, multiplier=100,
+                               risk_free_rate=0.05, strike_step=5)
+        selected = select_period(bars, args)
+        self.assertEqual(selected, bars[-2:])
+        warmup = volatility_warmup(bars, selected, args)
+        self.assertEqual(warmup, bars[:-2])
+
+        trades, pnl, _ = run_backtest(selected, args, warmup=warmup)
+        self.assertEqual([trade.action for trade in trades], ["ENTRY", "ENTRY", "EXIT", "EXIT"])
+        self.assertEqual({trade.day for trade in trades}, {bar.day for bar in selected})
+        curve = marked_pnl_curve(selected, trades, args, warmup=warmup)
+        self.assertAlmostEqual(curve[0], 0.0)
+        self.assertAlmostEqual(curve[-1], pnl)
+
+        args.vol_baseline_window = 50
+        self.assertEqual(volatility_warmup(bars, bars[-52:], args), [])
 
 
 if __name__ == "__main__":

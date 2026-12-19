@@ -28,7 +28,7 @@ def main(argv=None):
             today = date.today()
             progress = scanner.TickerScan(ib, symbol, args.ticker_timeout)
             underlying = scanner.resolve_stock(ib, scanner.WatchlistEntry(symbol), args, progress)
-            values = scanner.scan_instrument(ib, underlying, today, args, progress)
+            values = scanner.scan_instrument(ib, underlying, today, args, progress, iv_history_duration="52 W")
             progress.report("complete")
         except TimeoutError as exc:
             reason = f" ({exc})" if str(exc) else ""
@@ -41,7 +41,7 @@ def main(argv=None):
         return 1
 
     print(f"\n{underlying.symbol} | One short contract per leg | {today.isoformat()}\n")
-    scanner.print_table([(underlying.symbol, *values)])
+    scanner.print_table([(underlying.symbol, *values)], iv_rank_label="IV rank (52w)")
     print("\nMax return = midpoint premium / estimated standalone Reg T margin, before fees and slippage.")
     return 0
 

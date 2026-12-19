@@ -121,8 +121,8 @@ class WatchlistScannerTests(unittest.TestCase):
         ib.sleep.side_effect = sleep
         ib.reqSecDefOptParams.return_value = [chain]
         ib.reqHistoricalData.return_value = [
-            SimpleNamespace(date=date(2025, 6, 1), close=0.60),
-            SimpleNamespace(date=date(2025, 3, 1), close=0.20),
+            SimpleNamespace(date=date(2025, 12, 9), close=0.60),
+            SimpleNamespace(date=date(2025, 12, 4), close=0.20),
             SimpleNamespace(date=date(2025, 12, 31), close=0.30),
         ]
         ib.reqContractDetails.side_effect = [
@@ -161,12 +161,12 @@ class WatchlistScannerTests(unittest.TestCase):
                          ("EXAMPLE", "SMART", ""))
         self.assertEqual([[(c.right, c.strike) for c in request.args] for request in ib.qualifyContracts.call_args_list],
                          [[("P", 90), ("C", 114)], [("C", 115)]])
-        ib.reqHistoricalData.assert_called_once_with(stock, endDateTime="", durationStr="52 W", barSizeSetting="1 day",
+        ib.reqHistoricalData.assert_called_once_with(stock, endDateTime="", durationStr="30 D", barSizeSetting="1 day",
                                                      whatToShow="OPTION_IMPLIED_VOLATILITY", useRTH=True, timeout=30)
         ib.disconnect.assert_called_once()
         self.assertEqual([call.args[0].conId for call in ib.cancelMktData.call_args_list], [1, 2, 3, 2, 3])
         output = stdout.getvalue()
-        self.assertLess(output.index("RULES"), output.index("IV rank (52w)"))
+        self.assertLess(output.index("RULES"), output.index("IV Rank 30d"))
         self.assertIn("Ruleset: Short Strangle Strategy", output)
         self.assertIn("target 43 DTE", output)
         self.assertIn("31-55 DTE", output)
@@ -190,5 +190,5 @@ class WatchlistScannerTests(unittest.TestCase):
         self.assertIn("TIMEOUT | timed out while resolving stock contract; skipped", progress)
         self.assertIn("EXAMPLE | requesting option strike and expiry metadata", progress)
         self.assertIn("waiting for frozen option quotes", progress)
-        self.assertIn("EXAMPLE | requesting 52-week IV history", progress)
+        self.assertIn("EXAMPLE | requesting IV history (30 D)", progress)
         self.assertIn("EXAMPLE | complete", progress)

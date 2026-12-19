@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from statistics import NormalDist
+from typing import Sequence
 
 import short_strangle_rules as shared_rules
 from short_strangle_rules import (
@@ -123,9 +124,22 @@ def select_period(bars: list[Bar], args: argparse.Namespace) -> list[Bar]:
     end = datetime.strptime(args.end, "%Y-%m-%d").date() if args.end else bars[-1].day
     start = datetime.strptime(args.start, "%Y-%m-%d").date() if args.start else end - timedelta(days=365)
     selected = [bar for bar in bars if start <= bar.day <= end]
-    if len(selected) < max(args.vol_baseline_window, args.vol_window) + 2:
-        raise ValueError("The selected period does not contain enough bars for the volatility windows")
+    if len(selected) < 2:
+        raise ValueError("The selected period must contain at least two daily bars")
     return selected
+
+
+def volatility_warmup(all_bars: list[Bar], selected: list[Bar], args: argparse.Namespace) -> list[Bar]:
+    window = max(args.vol_window, args.vol_baseline_window)
+    if len(selected) >= window + 2:
+        return []
+
+    first_day = selected[0].day
+    warmup = [bar for bar in all_bars if bar.day < first_day][-window:]
+    if len(warmup) + len(selected) < args.vol_window + 2:
+        raise ValueError(f"The CSV needs at least {args.vol_window + 1} daily closes before the final backtest bar "
+                         "to calculate pricing volatility")
+    return warmup
 
 
 def log_returns(bars: list[Bar]) -> list[float]:
@@ -306,7 +320,7 @@ def active_day_summary(trades: list[Trade], limit: int = 10) -> list[tuple[date,
     return ranked[:limit]
 
 
-def run_backtest(bars: list[Bar], args: argparse.Namespace) -> tuple[list[Trade], float, list[str]]:
+def run_backtest(bars: list[Bar], args: argparse.Namespace, *, warmup: Sequence[Bar] = ()) -> tuple[list[Trade], float, list[str]]:
     trades: list[Trade] = []
     messages: list[str] = []
     cash = 0.0
@@ -316,7 +330,7 @@ def run_backtest(bars: list[Bar], args: argparse.Namespace) -> tuple[list[Trade]
     hedge_peak_price = None
     legs: dict[str, Leg] = {}
     expiry = None
-    history: list[Bar] = []
+    history = list(warmup)
 
     # Reserve the terminal bar for closing the remaining position.  This
     # prevents a final-day roll/reposition from creating an artificial open
@@ -535,7 +549,7 @@ def run_backtest(bars: list[Bar], args: argparse.Namespace) -> tuple[list[Trade]
 
     if legs:
         final = bars[-1]
-        vol = realized_vol(bars, args.vol_window) or 0.30
+        vol = realized_vol([*history, final], args.vol_window) or 0.30
         cash += close_all(trades, legs, final.day, final.close, vol, args, "end of backtest")
     if hedge_shares and hedge_entry_price is not None:
         final = bars[-1]
@@ -545,7 +559,7 @@ def run_backtest(bars: list[Bar], args: argparse.Namespace) -> tuple[list[Trade]
     return trades, cash, messages
 
 
-def marked_pnl_curve(bars: list[Bar], trades: list[Trade], args: argparse.Namespace) -> list[float]:
+def marked_pnl_curve(bars: list[Bar], trades: list[Trade], args: argparse.Namespace, *, warmup: Sequence[Bar] = ()) -> list[float]:
     """Mark open options and hedges daily, adding realized PnL for closed trades."""
     events_by_day: dict[date, list[Trade]] = defaultdict(list)
     for trade in trades:
@@ -555,7 +569,7 @@ def marked_pnl_curve(bars: list[Bar], trades: list[Trade], args: argparse.Namesp
     hedge_shares = 0
     hedge_open_cash_flow = 0.0
     realized_pnl = 0.0
-    history: list[Bar] = []
+    history = list(warmup)
     curve: list[float] = []
 
     for bar in bars:
@@ -603,10 +617,13 @@ def max_drawdown(curve: list[float]) -> float:
     return drawdown
 
 
-def print_report(trades: list[Trade], pnl: float, messages: list[str], bars: list[Bar], args: argparse.Namespace) -> None:
+def print_report(trades: list[Trade], pnl: float, messages: list[str], bars: list[Bar], args: argparse.Namespace,
+                 *, warmup: Sequence[Bar] = ()) -> None:
     print(f"Backtest period: {bars[0].day} to {bars[-1].day} ({len(bars)} daily bars)")
     print(f"Ruleset: {args.ruleset}")
     print("Approximation: daily closes + Black-Scholes prices using rolling realized volatility; no historical option quotes.")
+    if warmup:
+        print(f"Volatility warm-up: {len(warmup)} daily bars before the backtest period")
     print(f"Entry DTE target: {args.entry_dte}; entry delta: {args.entry_delta:.2f}; replacement delta: {args.replacement_delta:.2f}; alert delta: {args.alert_delta:.2f}; long-DTE reposition delta: {args.threat_delta:.2f}")
     print("Expiry selection: standard monthly expirations only (third Friday, shifted to Thursday when the market is closed). Entry/roll DTE is a target; the first monthly expiry on or after it is used.")
     print(f"Long-DTE reposition: DTE > {shared_rules.LONG_REPOSITION_MIN_DTE} and a threatened short-leg delta >= {args.threat_delta:.2f}; no upper-DTE limit.")
@@ -648,7 +665,7 @@ def print_report(trades: list[Trade], pnl: float, messages: list[str], bars: lis
         print(rendered + " | " + row[-1])
     print("\nSUMMARY")
     print(f"Estimated P&L: {format_money(pnl)}")
-    print(f"Max Drawdown: {format_money(max_drawdown(marked_pnl_curve(bars, trades, args)))}")
+    print(f"Max Drawdown: {format_money(max_drawdown(marked_pnl_curve(bars, trades, args, warmup=warmup)))}")
     print(f"Trade cash-flow rows: {len(trades)}")
     busiest = active_day_summary(trades)
     print("\nMOST ACTIVE DAYS (non-exit ledger action rows)")
@@ -662,9 +679,11 @@ def print_report(trades: list[Trade], pnl: float, messages: list[str], bars: lis
 
 def main() -> int:
     args = parse_args()
-    bars = select_period(read_bars(args.csv), args)
-    trades, pnl, messages = run_backtest(bars, args)
-    print_report(trades, pnl, messages, bars, args)
+    all_bars = read_bars(args.csv)
+    bars = select_period(all_bars, args)
+    warmup = volatility_warmup(all_bars, bars, args)
+    trades, pnl, messages = run_backtest(bars, args, warmup=warmup)
+    print_report(trades, pnl, messages, bars, args, warmup=warmup)
     return 0
 
 
