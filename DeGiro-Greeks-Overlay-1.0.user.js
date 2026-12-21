@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         DeGiro Greeks Overlay
 // @namespace    https://github.com/eguilder/blazing-trades
-// @version      1.5.1
+// @version      1.5.2
 // @description  Show option Greeks from local IBKR service
 // @match        https://trader.degiro.nl/trader/*
 // @grant        GM_xmlhttpRequest
@@ -36,6 +36,8 @@
 
     const API_URL = 'http://127.0.0.1:5000/greeks';
     const CACHE_TTL_MS = 5 * 60 * 1000;
+    const collapsedSections = new Set();
+    const euroFormat = new Intl.NumberFormat('nl-NL', { style: 'currency', currency: 'EUR' });
 
     const itmStyle = document.createElement('style');
     itmStyle.textContent = `
@@ -524,6 +526,10 @@
             bar.style.minWidth =
                 '220px';
 
+            bar.style.maxHeight = 'calc(100vh - 20px - 3cm)';
+            bar.style.boxSizing = 'border-box';
+            bar.style.overflowY = 'auto';
+
             document.body.appendChild(
                 bar
             );
@@ -532,9 +538,27 @@
         return bar;
     }
 
+    function rememberSummarySections(bar) {
+        for (const section of bar.querySelectorAll('details[data-section]')) {
+            if (section.hasAttribute('open')) {
+                collapsedSections.delete(section.dataset.section);
+            } else {
+                collapsedSections.add(section.dataset.section);
+            }
+        }
+    }
+
+    function summarySection(id, title, content) {
+        const open = collapsedSections.has(id) ? '' : ' open';
+        return `<details data-section="${id}"${open} style="border-top:1px solid #334155; padding:6px 0;">`
+            + `<summary style="cursor:pointer; color:#94a3b8; font-size:11px; text-transform:uppercase; letter-spacing:0.05em;">${title}</summary>`
+            + `<div style="padding-top:4px;">${content}</div></details>`;
+    }
+
     function showLoading() {
 
         const bar = ensurePanel();
+        rememberSummarySections(bar);
 
         bar.innerHTML =
             `<div style="margin-bottom:8px; font-weight:bold; color:#94a3b8;`
@@ -552,10 +576,12 @@
         thetaByTicker,
         premiumByTicker,
         marketByTicker,
-        positionVolByTicker
+        positionVolByTicker,
+        deltaContractsByTicker
     ) {
 
         const bar = ensurePanel();
+        rememberSummarySections(bar);
 
         const thetaColor =
             totalTheta < 0
@@ -664,6 +690,18 @@
                 + `<span style="font-weight:bold; color:#e2e8f0;">${(volatility * 100).toFixed(1)}%</span></div>`)
             .join('');
 
+        const syntheticValueLines = Object.entries(deltaContractsByTicker)
+            .sort(([left], [right]) => left.localeCompare(right))
+            .map(([ticker, deltaContracts]) => {
+                const spot = marketByTicker[ticker]?.spot;
+                const value = spot == null ? null : deltaContracts * 100 * spot;
+                const color = value == null ? '#94a3b8' : value >= 0 ? '#4ade80' : '#f87171';
+                return `<div style="display:flex; justify-content:space-between; gap:16px;">`
+                    + `<span style="color:#94a3b8;">${ticker}</span>`
+                    + `<span style="color:${color}; font-weight:bold;">${value == null ? '&mdash;' : euroFormat.format(value)}</span></div>`;
+            })
+            .join('');
+
         const timestamp =
             fetchedAt
                 ? fetchedAt.toLocaleTimeString(
@@ -676,36 +714,23 @@
                 )
                 : '-';
 
+        const portfolioTheta =
+            `<div style="display:flex; justify-content:space-between; gap:16px; margin-bottom:8px;">`
+            + `<span style="color:#94a3b8;">Portfolio &Theta;</span>`
+            + `<span style="color:${thetaColor}; font-weight:bold;">${totalTheta.toFixed(2)}</span></div>`;
+
         bar.innerHTML =
             `<div style="margin-bottom:8px; font-weight:bold; color:#94a3b8;`
             + ` text-transform:uppercase; font-size:11px; letter-spacing:0.05em;">`
             + `Greeks Summary`
             + `</div>`
-            + `<div style="display:flex; justify-content:space-between; gap:16px; margin-bottom:8px;">`
-            + `<span style="color:#94a3b8;">Portfolio Θ</span>`
-            + `<span style="color:${thetaColor}; font-weight:bold;">`
-            + `${totalTheta.toFixed(2)}</span>`
-            + `</div>`
-            + `<div style="margin-bottom:4px; color:#94a3b8; font-size:11px;`
-            + ` text-transform:uppercase; letter-spacing:0.05em;">Theta by Ticker</div>`
-            + thetaLines
-            + `<div style="border-top:1px solid #334155; margin-bottom:8px;"></div>`
-            + `<div style="margin-bottom:4px; color:#94a3b8; font-size:11px;`
-            + ` text-transform:uppercase; letter-spacing:0.05em;">Premium by Ticker</div>`
-            + premiumLines
-            + `<div style="border-top:1px solid #334155; margin:8px 0;"></div>`
-            + `<div style="margin-bottom:4px; color:#94a3b8; font-size:11px; text-transform:uppercase; letter-spacing:0.05em;">Implied Volatility</div>`
-            + ivLines
-            + `<div style="border-top:1px solid #334155; margin:8px 0;"></div>`
-            + `<div style="margin-bottom:4px; color:#94a3b8; font-size:11px; text-transform:uppercase; letter-spacing:0.05em;">Positions Volatility</div>`
-            + positionVolLines
-            + `<div style="border-top:1px solid #334155; margin:8px 0;"></div>`
-            + `<div style="margin-bottom:4px; color:#94a3b8; font-size:11px; text-transform:uppercase; letter-spacing:0.05em;">Spot Price / Change</div>`
-            + marketLines
-            + `<div style="border-top:1px solid #334155; margin:8px 0;"></div>`
-            + `<div style="margin-bottom:4px; color:#94a3b8; font-size:11px;`
-            + ` text-transform:uppercase; letter-spacing:0.05em;">Synthetic Shares</div>`
-            + deltaLines
+            + summarySection('theta', 'Theta by Ticker', portfolioTheta + thetaLines)
+            + summarySection('premium', 'Premium by Ticker', premiumLines)
+            + summarySection('iv', 'Implied Volatility', ivLines)
+            + summarySection('position-volatility', 'Positions Volatility', positionVolLines)
+            + summarySection('spot', 'Spot Price / Change', marketLines)
+            + summarySection('synthetic-shares', 'Synthetic Shares', deltaLines)
+            + summarySection('synthetic-value', 'Synthetic Share Value', syntheticValueLines)
             + `<div style="border-top:1px solid #334155; margin-top:8px; padding-top:6px;`
             + ` color:#475569; font-size:11px; text-align:right;">`
             + `Updated ${timestamp}`
@@ -742,6 +767,7 @@
         let totalTheta = 0;
         const thetaByTicker = {};
         const deltaByTicker = {};
+        const deltaContractsByTicker = {};
         const premiumByTicker = {};
         const marketByTicker = {};
         const positionVolByTicker = {};
@@ -784,11 +810,9 @@
                     g.theta
                 );
 
-            if (g.positionTheta != null) {
+            const ticker = g.underlying || position.underlying;
 
-                const ticker =
-                    g.underlying ||
-                    position.underlying;
+            if (g.positionTheta != null) {
 
                 totalTheta +=
                     g.positionTheta;
@@ -800,20 +824,17 @@
 
             if (g.positionDelta != null) {
 
-                const ticker =
-                    g.underlying ||
-                    position.underlying;
-
                 deltaByTicker[ticker] =
                     (deltaByTicker[ticker] || 0)
                     + g.positionDelta;
             }
 
-            if (g.positionPremium != null) {
+            if (Number.isFinite(g.delta) && Number.isFinite(position.qty)) {
+                deltaContractsByTicker[ticker] =
+                    (deltaContractsByTicker[ticker] || 0) + g.delta * position.qty;
+            }
 
-                const ticker =
-                    g.underlying ||
-                    position.underlying;
+            if (g.positionPremium != null) {
 
                 premiumByTicker[ticker] =
                     (premiumByTicker[ticker] || 0)
@@ -824,23 +845,21 @@
                 Number(position.qty) < 0 &&
                 Number.isFinite(Number(g.impliedVolatility))
             ) {
-                const ticker = g.underlying || position.underlying;
                 const current = positionVolByTicker[ticker] || { total: 0, count: 0 };
                 current.total += Number(g.impliedVolatility);
                 current.count += 1;
                 positionVolByTicker[ticker] = current;
             }
 
-            const ticker = g.underlying || position.underlying;
             const market = marketByTicker[ticker] || { spot: null, change: null, iv: null };
             // Prefer the explicit stock quote.  The option model's undPrice
             // follows the option subscription's market-data mode and may be
             // delayed even when the underlying stock quote is live.
-            if (Number.isFinite(Number(g.underlyingSpotPrice))) {
-                market.spot = Number(g.underlyingSpotPrice);
+            if (Number.isFinite(g.underlyingSpotPrice) && g.underlyingSpotPrice > 0) {
+                market.spot = g.underlyingSpotPrice;
                 market.spotIsLive = g.underlyingSpotIsLive === true;
-            } else if (Number.isFinite(Number(g.underlyingPrice))) {
-                market.spot = Number(g.underlyingPrice);
+            } else if (market.spot == null && Number.isFinite(g.underlyingPrice) && g.underlyingPrice > 0) {
+                market.spot = g.underlyingPrice;
                 market.spotIsLive = false;
             }
             if (Number.isFinite(Number(g.underlyingChange))) market.change = Number(g.underlyingChange);
@@ -870,7 +889,8 @@
                 thetaByTicker,
                 premiumByTicker,
                 marketByTicker,
-                averagePositionVolByTicker
+                averagePositionVolByTicker,
+                deltaContractsByTicker
             );
 
             window.__tmOptionMarketData = marketByTicker;
