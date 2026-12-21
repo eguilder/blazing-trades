@@ -20,7 +20,6 @@ A collection of tools for downloading IBKR market data, inspecting option positi
 ├── short_strangle_service.py            # Run Panopticon for IBKR positions and ruleset backtests
 ├── short_strangle_rules.py              # Load shared rules and classify positions
 ├── short_strangle_backtest.py           # Run the daily OHLC backtest in the terminal
-├── short_strangle_backtest.html         # Edit rules and explore a backtest in the browser
 ├── short_strangle_monte_carlo.py        # Search for cost-aware backtest rulesets
 ├── pl_report.py                         # Report realized P&L from broker CSV exports
 ├── data/
@@ -37,7 +36,7 @@ A collection of tools for downloading IBKR market data, inspecting option positi
 
 1. **Manage risk.** Open [Panopticon](#panopticon-dashboard) to review current IBKR positions and proposed adjustments in a browser, or run **`short_strangle_spot_check.py`** with a ruleset for a terminal report. Run **`ibkr_option_greeks.py`** for a portfolio-wide view of your option positions and Greeks.
 2. **Build a strategy.** Use **`ibkr_historical.py`** to download the ticker and history you want to study. Choose daily candles (`1d`) for the short-strangle tools. Run **`short_strangle_monte_carlo.py`** with that CSV, an evaluation count, and a starting ruleset such as **`data/short_strangle_rules.json`**. The optimizer saves a fitted ruleset JSON beside the CSV.
-3. **Visualize the strategy.** Use the dashboard’s **Backtest** tab to compare rulesets on the same ticker history. For a standalone run, pass the CSV and ruleset to **`short_strangle_backtest.py`** for a terminal report, or load both files in **`short_strangle_backtest.html`** for charts and an interactive trades table.
+3. **Visualize the strategy.** Use Panopticon’s **Backtest** tab to compare rulesets, view charts, and explore the trades table. Pass the CSV and ruleset to **`short_strangle_backtest.py`** for a terminal report.
 4. **Plan for expiration.** Run **`opex_spot.py`** to download its own Yahoo Finance data, then open the generated **`opex_study_results.csv`** in **`opex_spot.html`** to see the next monthly implied move. Use **`max_pain_ibkr.py`** with a ticker, a monthly expiry, and `--payout-report top10` or `within-1sd` to review max pain and the payout by strike from IBKR.
 
 ## DeGiro workflow
@@ -67,9 +66,8 @@ next ID automatically. The configured ID is the starting point.
 | `ibkr_historical.py` | 782 | `IB_HISTORICAL_CLIENT_ID` |
 | `short_strangle_service.py` | 783 | `IB_STRANGLE_SERVICE_CLIENT_ID` |
 
-The standalone HTML pages use Plotly from a CDN and read their inputs through
-file pickers. The short-strangle dashboard’s Backtest tab also loads files
-directly from `data/`. Download ticker history with `ibkr_historical.py` and keep
+The browser charts use Plotly from a CDN. Panopticon’s Backtest tab loads files
+from `data/` or through its file pickers. Download ticker history with `ibkr_historical.py` and keep
 strategy rulesets under `data/`. Git tracks the default ruleset and ignores local
 ruleset JSON files saved there.
 
@@ -326,7 +324,7 @@ TWS or IB Gateway must be running with API access enabled. Use `--market-data-ty
 Strategy rulesets live in `data/`. The text-mode backtester defaults to
 `data/short_strangle_rules.json`, and the live spot checker requires a path
 through `--ruleset`. Both use `short_strangle_rules.py` to apply the same decision
-rules. In the HTML backtester, select a ruleset using **Load shared ruleset JSON**.
+rules. In Panopticon’s **Backtest** tab, select a ruleset using **Ruleset JSON**.
 
 Reads short call/put pairs from the current IBKR portfolio and prints a
 read-only indication for each underlying and expiration: `HOLD`,
@@ -387,10 +385,9 @@ Default decision thresholds:
 - If both short-leg deltas are below 0.25 and one is below 0.10, recommend
   `REPOSITION` for legs below 0.20. The replacement target depends on the leg's
   current delta and the configured single-leg keep threshold.
-- If the short call is above 0.25 but no higher than 0.35 delta, the short put
-  is the untested leg with delta between 0.20 and 0.35 inclusive, and IV is
-  not spiked, recommend `HEDGE` by buying stock to offset the short call
-  delta.
+- A stock `HEDGE` requires spot above `hedge_min_spot` (500 by default), a
+  short-call delta above 0.25 and no greater than 0.35, an untested short-put
+  absolute delta between 0.20 and 0.35 inclusive, and no IV spike.
 - Absolute short-leg delta at least 0.45 and either a volatility spike or
   strike breach: `TEMPORARY_CLOSE_REVIEW`.
 - Otherwise: `HOLD`.
@@ -595,10 +592,18 @@ The rating uses the optimizer’s formula of gross P&L minus fill costs and
 maximum daily-close drawdown. Every trade ledger row
 counts as one fill, with a default cost of 100 currency units per fill. The
 comparison shows gross and net P&L, estimated fill costs, drawdown, and fill
-count alongside the score. The tab uses Panopticon’s dark theme and reuses the
-standalone browser backtester’s simulator. The interactive charts load Plotly
-from a CDN. Each chart has a **Maximize** control and can be restored with
+count alongside the score. The interactive charts load Plotly from a CDN.
+Each chart has a **Maximize** control and can be restored with
 **Restore** or Esc.
+
+- The **PnL chart** shows daily realized plus estimated unrealized P&L, with
+  separate markers for opens and closes. Hover over a day or fill for details.
+- The **OHLC chart** shares the selected date window and shows open strikes
+  and trade markers. Hover over a price bar for the prior-close change, open
+  contract value, position delta and theta, and running total P&L. The range
+  slider keeps the full dataset visible.
+- The **Trades table** lists each fill, cash flow, realized P&L for closed
+  positions, total end-of-day P&L, and the most active dates.
 
 ### Short-Strangle Daily-Bar Backtest
 
@@ -641,29 +646,11 @@ hedge entry while the short call remains threatened, or the call is still
 threatened at the time limit, it closes the stock hedge and repositions the
 option combo instead.
 
-### Browser backtester (`short_strangle_backtest.html`)
-
-Open the HTML page and choose a daily OHLC file under **Ticker data CSV**. Click
-**Load shared ruleset JSON** and select a file from `data/`. Set the synthetic
-strike increment and risk-free rate if needed, then click **Run backtest**. You
-can edit rules in the page and rerun without editing the source JSON. Use
-**Download customized ruleset JSON** to export your changes in the same
-schema. Save exports under `data/` for local use.
-
-- The **PnL chart** shows daily realized plus estimated unrealized P&L, with
-  separate markers for opens and closes. Hover over a day or fill for details.
-- The **OHLC chart** shares the selected date window and shows open strikes
-  and trade markers. Hover over a price bar for the prior-close change, open
-  contract value, position delta and theta, and running total P&L. The range
-  slider keeps the full dataset visible.
-- The **Trades table** lists each fill, cash flow, realized P&L for closed
-  positions, total end-of-day P&L, and the most active dates.
-
 ### Shared rules module (`short_strangle_rules.py`)
 
 This module validates ruleset JSON, classifies option positions, and provides
 the U.S. monthly expiration calendar. It has no standalone command. Python
-tools use it directly, and the HTML backtester reads the same JSON schema.
+tools use it directly, and Panopticon’s Backtest tab reads the same JSON schema.
 
 Rulesets contain `schema_version`, `name`, and `parameters`. The early
 reposition window includes both DTE boundaries, while the long reposition rule
@@ -672,6 +659,11 @@ ignored. Optional `risk_reposition_delta` and `risk_roll_delta` add decisions
 based on either leg's absolute delta. The risk roll replaces both legs in a
 later monthly expiration. Saved optimizer results can also include metrics in
 `optimization_result`.
+
+The optional `parameters.hedge_min_spot` defaults to `500` for older rulesets.
+A new stock hedge requires a known spot strictly above that value in the
+underlying's quote currency. Set it to `0` to allow hedges at any positive spot.
+Panopticon exposes the setting under **Edit strategy rules → Hedge rules**.
 
 ### Monte Carlo optimizer (`short_strangle_monte_carlo.py`)
 

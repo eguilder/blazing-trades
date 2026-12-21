@@ -631,6 +631,7 @@ def print_report(trades: list[Trade], pnl: float, messages: list[str], bars: lis
     if risk_roll_delta is not None:
         print(f"Risk roll: either leg at |delta| >= {risk_roll_delta:.2f} triggers a roll of both legs to a later monthly expiry, subject to temporary-close precedence.")
     print(f"Roll: replace both legs into the same new expiry. Reposition: keep the untested leg when |delta| >= {shared_rules.SINGLE_LEG_KEEP_DELTA_MIN:.2f}; if below, adjust it toward {shared_rules.LOW_DELTA_REPLACEMENT_TARGET:.2f}")
+    print(f"Hedge entry requires underlying spot above {shared_rules.HEDGE_MIN_SPOT:g} in its quote currency.")
     print(f"Hedge: no pyramiding; close on a daily-close retracement, when an option action is triggered, or after {shared_rules.HEDGE_MAX_HOLD_DAYS} trading bars. Continued upside, or a still-threatened call at the time limit, closes the hedge and repositions the call.")
     print(f"Temporary close: delta >= {args.close_review_delta:.2f} and either a strike breach or rolling realized volatility >= baseline x {args.vol_spike_ratio:.2f}; close both legs at that bar's close, realize PnL, then allow entry on the next eligible bar.")
     print("\nTRADES")

@@ -17,7 +17,7 @@ from statistics import NormalDist
 from types import SimpleNamespace
 from typing import Iterable
 
-from flask import Flask, Response, abort, jsonify, request
+from flask import Flask, Response, abort, jsonify, render_template, request
 
 # The spot-check module sets up the asyncio event loop required by ib_insync.
 import short_strangle_spot_check as check
@@ -373,6 +373,9 @@ def review_group(
 
 def propose_trade(legs, spot, historical_vol, args, stock_positions, later_expiry, replacement_quotes,
                   refine_replacement=None):
+    if not check.valid_number(spot) or spot <= 0:
+        spot = next((leg.underlying_price for leg in legs.values()
+                     if check.valid_number(leg.underlying_price) and leg.underlying_price > 0), None)
     rule_decision = check.decision(
         legs, spot, historical_vol, args.vol_spike_ratio, args.threat_delta,
         args.close_delta, args.hedge_max_call_delta
@@ -401,8 +404,6 @@ def propose_trade(legs, spot, historical_vol, args, stock_positions, later_expir
             reasons.append(
                 f"existing stock position ({stock_shares:+g} shares) must be closed with the advised option action; do not add to the hedge"
             )
-    if spot is None:
-        spot = next((leg.underlying_price for leg in legs.values() if leg.underlying_price is not None), None)
     replacements = {}
     replacement_issues = {}
     shared_roll_expiry = None
@@ -1157,9 +1158,8 @@ def create_app(args):
 
     @app.get("/backtest")
     def backtest_page():
-        html = (ROOT / "short_strangle_backtest.html").read_text(encoding="utf-8")
-        head, end = html.rsplit("</body>", 1)
-        return Response(head + BACKTEST_INTEGRATION + "</body>" + end, mimetype="text/html",
+        html = render_template("panopticon_backtest.html", backtest_integration=BACKTEST_INTEGRATION)
+        return Response(html, mimetype="text/html",
                         headers={"Content-Security-Policy": "frame-ancestors 'self'"})
 
     @app.get("/api/backtest/<kind>")

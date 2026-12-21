@@ -1,7 +1,11 @@
+import json
 import unittest
 from datetime import date, timedelta
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
+import short_strangle_rules as rules
 from short_strangle_spot_check import (
     Leg,
     decision,
@@ -52,12 +56,33 @@ class ShortStrangleDecisionTests(unittest.TestCase):
         self.assertEqual(action, "REPOSITION")
         self.assertTrue(any("tighten only legs" in reason for reason in reasons))
 
-    def test_hedge_is_available_for_moderately_threatened_call(self):
-        expiry = (date.today() + timedelta(days=30)).strftime("%Y%m%d")
-        legs = {"P": leg("P", 90, delta=-0.22, expiry=expiry), "C": leg("C", 110, delta=0.30, expiry=expiry, iv=0.30)}
-        action, reasons = decision(legs, 100, 0.30, 1.25, 0.35, 0.45, 0.35)
-        self.assertEqual(action, "HEDGE")
-        self.assertTrue(any("buy stock" in reason for reason in reasons))
+    def test_hedge_uses_default_or_custom_spot_floor(self):
+        expiry = (date.today() + timedelta(days=22)).strftime("%Y%m%d")
+        legs = {
+            "P": leg("P", 90, delta=-0.22, expiry=expiry),
+            "C": leg("C", 610, delta=0.30, iv=0.30, expiry=expiry),
+        }
+        self.addCleanup(rules.configure_ruleset, rules.RULESET_PATH)
+        saved = rules.load_ruleset(rules.DEFAULT_RULESET_PATH)
+        saved["parameters"].pop("hedge_min_spot")
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "rules.json"
+            path.write_text(json.dumps(saved), encoding="utf-8")
+            self.assertEqual(rules.configure_ruleset(path)["parameters"]["hedge_min_spot"], 500)
+            for spot, expected in ((None, "REPOSITION"), (500, "REPOSITION"), (500.01, "HEDGE")):
+                with self.subTest(spot=spot):
+                    self.assertEqual(decision(legs, spot, 0.30, 1.25, 0.35, 0.45, 0.35).action, expected)
+
+            saved["parameters"]["hedge_min_spot"] = 99.5
+            path.write_text(json.dumps(saved), encoding="utf-8")
+            rules.configure_ruleset(path)
+            self.assertEqual(decision(legs, 100, 0.30, 1.25, 0.35, 0.45, 0.35).action, "HEDGE")
+
+            for invalid in (-1, True, None, "500"):
+                saved["parameters"]["hedge_min_spot"] = invalid
+                path.write_text(json.dumps(saved), encoding="utf-8")
+                with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "hedge_min_spot"):
+                    rules.load_ruleset(path)
 
     def test_close_review_precedes_roll(self):
         expiry = (date.today() + timedelta(days=30)).strftime("%Y%m%d")

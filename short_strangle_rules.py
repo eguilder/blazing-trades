@@ -11,10 +11,11 @@ from pathlib import Path
 
 
 DEFAULT_RULESET_PATH = Path(__file__).resolve().parent / "data" / "short_strangle_rules.json"
+DEFAULT_HEDGE_MIN_SPOT = 500
 RULESET_PATH = Path(os.environ.get("SHORT_STRANGLE_RULESET", DEFAULT_RULESET_PATH))
 REQUIRED_PARAMETERS = (
     "entry_dte", "entry_delta", "replacement_delta", "alert_delta", "threat_delta",
-    "close_review_delta", "hedge_max_call_delta", "hedge_min_untested_delta",
+    "close_review_delta", "hedge_min_spot", "hedge_max_call_delta", "hedge_min_untested_delta",
     "hedge_max_untested_delta", "hedge_max_hold_days", "vol_spike_ratio", "roll_dte",
     "early_reposition_min_dte", "early_reposition_max_dte",
     "long_reposition_min_dte",
@@ -42,6 +43,7 @@ def load_ruleset(path: str | Path | None = None) -> dict:
     else:
         parameters.pop("single_leg_untested_delta_max", None)
     parameters.setdefault("low_delta_replacement_target", 0.25)
+    parameters.setdefault("hedge_min_spot", DEFAULT_HEDGE_MIN_SPOT)
     parameters.setdefault("hedge_max_hold_days", 3)
     # Older rulesets capped the long-DTE reposition window at 40 DTE.
     parameters.pop("long_reposition_max_dte", None)
@@ -58,6 +60,8 @@ def load_ruleset(path: str | Path | None = None) -> dict:
     ]
     if invalid:
         raise ValueError(f"Ruleset {selected_path} has non-numeric parameters: {', '.join(invalid)}")
+    if parameters["hedge_min_spot"] < 0:
+        raise ValueError(f"Ruleset {selected_path} hedge_min_spot must be nonnegative")
     for key in ("risk_reposition_delta", "risk_roll_delta"):
         if key not in parameters:
             continue
@@ -74,7 +78,7 @@ def configure_ruleset(path: str | Path | None = None) -> dict:
     """Select the active ruleset and refresh the module's parameter constants."""
     global RULESET_PATH, RULESET, PARAMETERS
     global ENTRY_DTE, ENTRY_DELTA, REPLACEMENT_DELTA, ALERT_DELTA, THREAT_DELTA
-    global CLOSE_REVIEW_DELTA, HEDGE_MAX_CALL_DELTA, HEDGE_MIN_UNTESTED_DELTA
+    global CLOSE_REVIEW_DELTA, HEDGE_MIN_SPOT, HEDGE_MAX_CALL_DELTA, HEDGE_MIN_UNTESTED_DELTA
     global HEDGE_MAX_UNTESTED_DELTA, HEDGE_MAX_HOLD_DAYS, VOL_SPIKE_RATIO, ROLL_DTE
     global EARLY_REPOSITION_MIN_DTE, EARLY_REPOSITION_MAX_DTE
     global LONG_REPOSITION_MIN_DTE, LONG_REPOSITION_DELTA
@@ -93,6 +97,7 @@ def configure_ruleset(path: str | Path | None = None) -> dict:
     ALERT_DELTA = float(PARAMETERS["alert_delta"])
     THREAT_DELTA = float(PARAMETERS["threat_delta"])
     CLOSE_REVIEW_DELTA = float(PARAMETERS["close_review_delta"])
+    HEDGE_MIN_SPOT = float(PARAMETERS["hedge_min_spot"])
     HEDGE_MAX_CALL_DELTA = float(PARAMETERS["hedge_max_call_delta"])
     HEDGE_MIN_UNTESTED_DELTA = float(PARAMETERS["hedge_min_untested_delta"])
     HEDGE_MAX_UNTESTED_DELTA = float(PARAMETERS["hedge_max_untested_delta"])
@@ -294,12 +299,16 @@ def classify_position(
         ), rights)
 
     if (
-        abs_call > alert_delta
+        spot is not None
+        and math.isfinite(spot)
+        and spot > HEDGE_MIN_SPOT
+        and abs_call > alert_delta
         and abs_call <= hedge_max_call_delta
         and HEDGE_MIN_UNTESTED_DELTA <= abs_put <= HEDGE_MAX_UNTESTED_DELTA
         and not vol_spike
     ):
         return RuleDecision("HEDGE", (
+            f"underlying spot is above {HEDGE_MIN_SPOT:g}",
             f"short call delta is above {alert_delta:.2f} but not materially elevated",
             f"untested short put is between {HEDGE_MIN_UNTESTED_DELTA:.2f} and {HEDGE_MAX_UNTESTED_DELTA:.2f} delta inclusive and IV is not spiked",
             "buy stock to offset the short call delta instead of repositioning",

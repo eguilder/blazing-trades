@@ -8,6 +8,7 @@
     "alert_delta": 0.25,
     "threat_delta": 0.35,
     "close_review_delta": 0.45,
+    "hedge_min_spot": 500,
     "hedge_max_call_delta": 0.35,
     "hedge_min_untested_delta": 0.20,
     "hedge_max_untested_delta": 0.35,

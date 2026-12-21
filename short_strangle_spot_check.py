@@ -571,7 +571,7 @@ def print_rules(args: argparse.Namespace) -> None:
         ),
         f"REPOSITION: keep the untested leg unchanged when |delta| >= {SINGLE_LEG_KEEP_DELTA_MIN:.2f}; if below, reposition it too toward {LOW_DELTA_REPLACEMENT_TARGET:.2f}",
         f"Low-delta tightening: if both legs are < {ALERT_DELTA:.2f} and one is < {LOW_DELTA_TRIGGER:.2f}, reposition legs < {LOW_DELTA_REPLACE_BELOW:.2f} toward {LOW_DELTA_REPLACEMENT_TARGET:.2f} delta",
-        f"HEDGE: call delta > {ALERT_DELTA:.2f} and <= {args.hedge_max_call_delta:.2f}, untested put delta >= {HEDGE_MIN_UNTESTED_DELTA:.2f} and <= {HEDGE_MAX_UNTESTED_DELTA:.2f}, and no IV spike; buy stock to offset the call",
+        f"HEDGE: spot > {shared_rules.HEDGE_MIN_SPOT:g} in its quote currency, call delta > {ALERT_DELTA:.2f} and <= {args.hedge_max_call_delta:.2f}, untested put delta >= {HEDGE_MIN_UNTESTED_DELTA:.2f} and <= {HEDGE_MAX_UNTESTED_DELTA:.2f}, and no IV spike; buy stock to offset the call",
         "Existing same-ticker stock positions are included in current delta; if shares are present, the action includes closing them and does not add to the hedge",
         f"Temporary-close review: delta >= {args.close_delta:.2f} and either a strike breach or IV/HV >= {args.vol_spike_ratio:.2f}x",
         "Outside-hours fallback: use IBKR spot and historical volatility for estimated deltas when option Greeks are unavailable",
