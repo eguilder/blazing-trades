@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         DeGiro Greeks Overlay
 // @namespace    https://github.com/eguilder/blazing-trades
-// @version      1.5.10
+// @version      1.5.11
 // @description  Show option Greeks from local IBKR service
 // @match        https://trader.degiro.nl/trader/*
 // @grant        GM_xmlhttpRequest
@@ -556,25 +556,39 @@
             + `<div style="padding-top:4px;">${content}</div></details>`;
     }
 
-    function getContractDeltas(positions, greeks) {
+    function getComboDeltas(positions, greeks) {
         const deltaByRow = new Map(greeks.map(row => [String(row.rowId), row.delta]));
-        const deltas = new Map();
-        for (const { rowId, underlying, right, strike, expiry } of positions) {
+        const combos = new Map();
+        for (const { rowId, underlying, right, strike, expiry, qty } of positions) {
             const date = `${expiry.slice(0, 4)}-${expiry.slice(4, 6)}-${expiry.slice(6)}`;
-            const contract = `${underlying} ${right}${strike} ${date}`;
+            const combo = `${underlying} ${date}`;
+            const legs = combos.get(combo) || new Map();
+            const contract = `${right}${strike}`;
+            const leg = legs.get(contract) || { qty: 0, delta: null };
+            leg.qty += qty;
             const delta = deltaByRow.get(rowId);
-            if (Number.isFinite(delta)) {
-                deltas.set(contract, delta);
-            } else if (!deltas.has(contract)) {
-                deltas.set(contract, null);
-            }
+            if (Number.isFinite(delta)) leg.delta = delta;
+            legs.set(contract, leg);
+            combos.set(combo, legs);
+        }
+
+        const deltas = new Map();
+        for (const [combo, legs] of combos) {
+            const openLegs = [...legs.values()].filter(leg => leg.qty !== 0);
+            if (!openLegs.length) continue;
+            const complete = openLegs.every(leg => Number.isFinite(leg.qty) && Number.isFinite(leg.delta));
+            const delta = complete
+                ? openLegs.reduce((sum, leg) => sum + Math.sign(leg.qty) * leg.delta, 0)
+                : null;
+            deltas.set(combo, delta);
         }
         return deltas;
     }
 
-    function contractDeltaColor(delta) {
+    function comboDeltaColor(delta) {
         if (delta == null) return '#94a3b8';
-        const magnitude = Math.abs(delta);
+        // Remove floating-point noise at the color thresholds.
+        const magnitude = Number(Math.abs(delta).toFixed(12));
         if (magnitude > 0.35) return '#f87171';
         if (magnitude > 0.25) return '#fb923c';
         if (magnitude >= 0.16) return '#4ade80';
@@ -610,7 +624,7 @@
         totalTheta,
         deltaByTicker,
         thetaByTicker,
-        contractDeltas,
+        comboDeltas,
         premiumByTicker,
         marketByTicker,
         positionVolByTicker
@@ -645,11 +659,11 @@
                 })
                 .join('');
 
-        const contractDeltaLines = [...contractDeltas]
-            .sort(([left], [right]) => left.localeCompare(right, undefined, { numeric: true }))
-            .map(([contract, delta]) => `<div style="display:flex; justify-content:space-between; gap:16px;">`
-                + `<span style="color:#94a3b8;">${contract}</span>`
-                + `<span style="color:${contractDeltaColor(delta)}; font-weight:bold;">${formatGreek(delta)}</span></div>`)
+        const comboDeltaLines = [...comboDeltas]
+            .sort(([left], [right]) => left.localeCompare(right))
+            .map(([combo, delta]) => `<div style="display:flex; justify-content:space-between; gap:16px;">`
+                + `<span style="color:#94a3b8;">${combo}</span>`
+                + `<span style="color:${comboDeltaColor(delta)}; font-weight:bold;">${formatGreek(delta)}</span></div>`)
             .join('');
 
         const deltaLines =
@@ -783,7 +797,7 @@
             + `</div>`
             + portfolioTheta
             + summarySection('theta', 'Theta by Ticker', thetaLines)
-            + summarySection('delta', 'Delta by Contract', contractDeltaLines)
+            + summarySection('delta', 'Delta by Combo', comboDeltaLines)
             + summarySection('premium', 'Premium by Ticker', premiumLines)
             + summarySection('iv', 'Implied Volatility', ivLines)
             + summarySection('position-volatility', 'Positions Volatility', positionVolLines)
@@ -942,7 +956,7 @@
                 totalTheta,
                 deltaByTicker,
                 thetaByTicker,
-                getContractDeltas(currentPositions, greeks),
+                getComboDeltas(currentPositions, greeks),
                 premiumByTicker,
                 marketByTicker,
                 averagePositionVolByTicker
