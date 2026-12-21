@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         DeGiro Greeks Overlay
 // @namespace    https://github.com/eguilder/blazing-trades
-// @version      1.5.11
+// @version      1.5.12
 // @description  Show option Greeks from local IBKR service
 // @match        https://trader.degiro.nl/trader/*
 // @grant        GM_xmlhttpRequest
@@ -38,6 +38,12 @@
     const CACHE_TTL_MS = 5 * 60 * 1000;
     const collapsedSections = new Set();
     const euroFormat = new Intl.NumberFormat('nl-NL', { style: 'currency', currency: 'EUR' });
+    const euroChangeFormat = new Intl.NumberFormat('nl-NL', {
+        style: 'currency', currency: 'EUR', signDisplay: 'exceptZero'
+    });
+    const percentChangeFormat = new Intl.NumberFormat('nl-NL', {
+        style: 'percent', minimumFractionDigits: 2, maximumFractionDigits: 2, signDisplay: 'exceptZero'
+    });
 
     const itmStyle = document.createElement('style');
     itmStyle.textContent = `
@@ -298,23 +304,39 @@
             : '-';
     }
 
-    function numericCell(row, names) {
-        for (const name of names) {
-            const cell = row.querySelector(`[data-field="${name}"]`);
-            if (!cell) continue;
-            const value = Number(cell.textContent.replace(/[^\d,.-]/g, '').replace(',', '.'));
-            if (Number.isFinite(value)) return value;
-        }
-        return null;
-    }
-
     function getSpotChange(ticker) {
         const row = [...document.querySelectorAll('tbody tr')].find(candidate => {
             const product = candidate.querySelector('[data-name="productName"]');
             return product && product.textContent.trim().toUpperCase() === ticker;
         });
         if (!row) return null;
-        return numericCell(row, ['change', 'priceChange', 'dailyChange', 'changeValue']);
+        for (const field of ['change', 'priceChange', 'dailyChange', 'changeValue']) {
+            const cell = row.querySelector(`[data-field="${field}"]`);
+            if (!cell) continue;
+            const text = cell.textContent;
+            const numeric = text.replace(/\u2212/g, '-').replace(/[^\d,.-]/g, '');
+            if (!/\d/.test(numeric)) continue;
+            const value = Number(numeric.includes(',') ? numeric.replace(/\./g, '').replace(',', '.') : numeric);
+            if (Number.isFinite(value)) {
+                return text.includes('%') ? { percent: value / 100 } : { amount: value };
+            }
+        }
+        return null;
+    }
+
+    function completeSpotChange(ticker, market) {
+        const fallback = market.change == null ? getSpotChange(ticker) : null;
+        if (fallback?.percent != null && fallback.percent > -1) {
+            market.changePercent = fallback.percent;
+            if (market.spot != null) {
+                market.change = market.spot * fallback.percent / (1 + fallback.percent);
+            }
+            return;
+        }
+
+        market.change ??= fallback?.amount ?? null;
+        const previousClose = market.spot != null && market.change != null ? market.spot - market.change : null;
+        market.changePercent = previousClose > 0 ? market.change / previousClose : null;
     }
 
     function updateItmHighlight(row, inTheMoney) {
@@ -605,6 +627,19 @@
         return '#ffffff';
     }
 
+    function changeColor(change) {
+        if (change == null || change === 0) return '#94a3b8';
+        return change > 0 ? '#4ade80' : '#f87171';
+    }
+
+    function sumAvailableAmounts(amounts) {
+        const available = amounts.filter(Number.isFinite);
+        return {
+            total: available.length ? available.reduce((sum, amount) => sum + amount, 0) : null,
+            partial: available.length > 0 && available.length < amounts.length
+        };
+    }
+
     function showLoading() {
 
         const bar = ensurePanel();
@@ -712,12 +747,11 @@
             .sort(([left], [right]) => left.localeCompare(right))
             .map(([ticker, market]) => {
                 const spot = market.spot == null ? '-' : market.spot.toFixed(2);
-                const change = market.change == null ? '-' : `${market.change >= 0 ? '+' : ''}${market.change.toFixed(2)}`;
-                const color = market.change == null ? '#cbd5e1' : market.change >= 0 ? '#4ade80' : '#f87171';
+                const change = market.changePercent;
                 return `<div style="display:flex; justify-content:space-between; gap:16px;">`
                     + `<span style="color:#94a3b8;">${ticker}</span>`
                     + `<span style="font-weight:bold;"><span>${spot}</span> `
-                    + `<span style="color:${color};">${change}</span></span></div>`;
+                    + `<span style="color:${changeColor(change)};">${change == null ? '&mdash;' : percentChangeFormat.format(change)}</span></span></div>`;
             }).join('');
 
         const ivLines = Object.entries(marketByTicker)
@@ -750,26 +784,29 @@
         const syntheticValues = Object.entries(deltaByTicker)
             .sort(([left], [right]) => left.localeCompare(right))
             .map(([ticker, syntheticShares]) => {
-                const spot = marketByTicker[ticker]?.spot;
-                return [ticker, spot == null ? null : syntheticShares * spot];
+                const market = marketByTicker[ticker];
+                return {
+                    ticker,
+                    value: market?.spot == null ? null : syntheticShares * market.spot,
+                    change: market?.change == null ? null : syntheticShares * market.change
+                };
             });
 
-        const syntheticValueLines = syntheticValues
-            .map(([ticker, value]) => {
-                const color = value == null ? '#94a3b8' : value >= 0 ? '#4ade80' : '#f87171';
-                return `<div style="display:flex; justify-content:space-between; gap:16px;">`
-                    + `<span style="color:#94a3b8;">${ticker}</span>`
-                    + `<span style="color:${color}; font-weight:bold;">${value == null ? '&mdash;' : euroFormat.format(value)}</span></div>`;
-            })
-            .join('');
+        const syntheticValueLines = `<div style="display:grid; grid-template-columns:1fr auto auto; column-gap:12px; white-space:nowrap;">`
+            + `<span></span><span style="color:#94a3b8; font-size:11px; text-align:right;">Value</span>`
+            + `<span style="color:#94a3b8; font-size:11px; text-align:right;">Day Change</span>`
+            + syntheticValues.map(({ ticker, value, change }) => {
+                const valueColor = value == null ? '#94a3b8' : value >= 0 ? '#4ade80' : '#f87171';
+                return `<span style="color:#94a3b8;">${ticker}</span>`
+                    + `<span style="color:${valueColor}; font-weight:bold; text-align:right;">${value == null ? '&mdash;' : euroFormat.format(value)}</span>`
+                    + `<span style="color:${changeColor(change)}; font-weight:bold; text-align:right;">${change == null ? '&mdash;' : euroChangeFormat.format(change)}</span>`;
+            }).join('')
+            + `</div>`;
 
-        const availableValues = syntheticValues.filter(([, value]) => value != null);
-        const totalValue = availableValues.length
-            ? availableValues.reduce((total, [, value]) => total + value, 0)
-            : null;
-        const totalLabel = totalValue != null && availableValues.length < syntheticValues.length
-            ? 'Net Synthetic Value (partial)'
-            : 'Net Synthetic Value';
+        const { total: totalValue, partial: partialValue } = sumAvailableAmounts(syntheticValues.map(row => row.value));
+        const { total: totalChange, partial: partialChange } = sumAvailableAmounts(syntheticValues.map(row => row.change));
+        const totalLabel = partialValue ? 'Net Synthetic Value (partial)' : 'Net Synthetic Value';
+        const changeLabel = partialChange ? 'Total Day Change (partial)' : 'Total Day Change';
         const totalColor = netSyntheticValueColor(totalValue);
 
         const timestamp =
@@ -809,6 +846,9 @@
             + `<div style="display:flex; justify-content:space-between; gap:16px;">`
             + `<span style="color:#94a3b8;">${totalLabel}</span>`
             + `<span style="color:${totalColor}; font-weight:bold; white-space:nowrap;">${totalValue == null ? '&mdash;' : euroFormat.format(totalValue)}</span></div>`
+            + `<div style="display:flex; justify-content:space-between; gap:16px;">`
+            + `<span style="color:#94a3b8;">${changeLabel}</span>`
+            + `<span style="color:${changeColor(totalChange)}; font-weight:bold; white-space:nowrap;">${totalChange == null ? '&mdash;' : euroChangeFormat.format(totalChange)}</span></div>`
             + `<div style="color:#475569; font-size:11px; text-align:right;">Updated ${timestamp}</div></div>`;
     }
 
@@ -924,28 +964,31 @@
             // Prefer the explicit stock quote.  The option model's undPrice
             // follows the option subscription's market-data mode and may be
             // delayed even when the underlying stock quote is live.
-            if (Number.isFinite(g.underlyingSpotPrice) && g.underlyingSpotPrice > 0) {
-                market.spot = g.underlyingSpotPrice;
-                market.spotIsLive = g.underlyingSpotIsLive === true;
-            } else if (market.spot == null && Number.isFinite(g.underlyingPrice) && g.underlyingPrice > 0) {
-                market.spot = g.underlyingPrice;
-                market.spotIsLive = false;
+            const explicitSpot = Number.isFinite(g.underlyingSpotPrice) && g.underlyingSpotPrice > 0;
+            const spot = explicitSpot ? g.underlyingSpotPrice : g.underlyingPrice;
+            if (Number.isFinite(spot) && spot > 0 && (explicitSpot || market.spot == null)) {
+                if (spot !== market.spot || Number.isFinite(g.underlyingChange)) {
+                    market.change = Number.isFinite(g.underlyingChange) ? g.underlyingChange : null;
+                }
+                market.spot = spot;
+                market.spotIsLive = explicitSpot && g.underlyingSpotIsLive === true;
             }
-            if (Number.isFinite(Number(g.underlyingChange))) market.change = Number(g.underlyingChange);
             if (Number.isFinite(Number(g.historicalVolatility))) market.hv = Number(g.historicalVolatility);
             if (Number.isFinite(Number(g.underlyingImpliedVolatility))) {
                 market.iv = Number(g.underlyingImpliedVolatility);
             } else if (market.iv == null && Number.isFinite(Number(g.impliedVolatility))) {
                 market.iv = Number(g.impliedVolatility);
             }
-            const spotChange = getSpotChange(ticker);
-            if (spotChange != null) market.change = spotChange;
             marketByTicker[ticker] = market;
 
             rendered += 1;
         });
 
         if (rendered > 0) {
+
+            for (const [ticker, market] of Object.entries(marketByTicker)) {
+                completeSpotChange(ticker, market);
+            }
 
             const averagePositionVolByTicker = Object.fromEntries(
                 Object.entries(positionVolByTicker)
