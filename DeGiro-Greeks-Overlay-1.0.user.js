@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         DeGiro Greeks Overlay
 // @namespace    https://github.com/eguilder/blazing-trades
-// @version      1.5.8
+// @version      1.5.9
 // @description  Show option Greeks from local IBKR service
 // @match        https://trader.degiro.nl/trader/*
 // @grant        GM_xmlhttpRequest
@@ -588,7 +588,7 @@
         if (magnitude >= 35000) return '#f87171';
         if (magnitude >= 25000) return '#fb923c';
         if (magnitude >= 15000) return '#4ade80';
-        if (magnitude > 10000) return '#facc15';
+        if (magnitude > 5000) return '#facc15';
         return '#ffffff';
     }
 
