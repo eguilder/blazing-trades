@@ -18,6 +18,7 @@ import short_strangle_rules as rules
 # The spot-check module sets up the event loop needed when ib_insync imports on Python 3.14.
 import short_strangle_spot_check as check
 from ib_insync import Contract, RequestError  # noqa: E402
+from ibkr_connection import connect_with_client_id_retry, preferred_client_id
 
 
 DEFAULT_WATCHLIST_DIR = Path(__file__).resolve().parent / "data" / "watchlists"
@@ -125,8 +126,8 @@ def read_watchlist(path):
 def connect(args):
     ib = check.IB()
     ib.RequestTimeout = 30
+    connect_with_client_id_retry(ib, args.host, args.port, args.client_id, timeout=8, readonly=True)
     try:
-        ib.connect(args.host, args.port, clientId=args.client_id, timeout=8, readonly=True)
         ib.reqMarketDataType(args.market_data_type)
     except Exception:
         ib.disconnect()
@@ -496,7 +497,7 @@ def add_scan_arguments(parser, *, default_ruleset=None):
                         help="CSV or JSON ruleset supplying the entry DTE and delta")
     parser.add_argument("--host", default=check.DEFAULT_HOST)
     parser.add_argument("--port", type=int, default=check.DEFAULT_PORT)
-    parser.add_argument("--client-id", type=int, default=int(os.getenv("IB_WATCHLIST_CLIENT_ID", "781")))
+    parser.add_argument("--client-id", type=int, default=preferred_client_id("IB_WATCHLIST_CLIENT_ID"))
     parser.add_argument("--exchange", default=check.DEFAULT_EXCHANGE, help="Preferred option exchange")
     parser.add_argument("--stock-exchange", default=check.DEFAULT_STOCK_EXCHANGE)
     parser.add_argument("--currency", default=check.DEFAULT_CURRENCY, help="Currency for rows without a contract ID")

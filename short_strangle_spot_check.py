@@ -27,6 +27,7 @@ from typing import Iterable
 asyncio.set_event_loop(asyncio.new_event_loop())
 
 from ib_insync import IB, Option, Stock  # noqa: E402
+from ibkr_connection import connect_with_client_id_retry, preferred_client_id
 import short_strangle_rules as shared_rules
 from short_strangle_rules import (
     configure_ruleset,
@@ -37,7 +38,7 @@ from short_strangle_rules import (
 
 DEFAULT_HOST = os.getenv("IB_HOST", "127.0.0.1")
 DEFAULT_PORT = int(os.getenv("IB_PORT", "7496"))
-DEFAULT_CLIENT_ID = int(os.getenv("IB_STRANGLE_CLIENT_ID", "780"))
+DEFAULT_CLIENT_ID = preferred_client_id("IB_STRANGLE_CLIENT_ID")
 DEFAULT_EXCHANGE = os.getenv("IB_OPTION_EXCHANGE", "SMART")
 DEFAULT_STOCK_EXCHANGE = os.getenv("IB_STOCK_EXCHANGE", "SMART")
 DEFAULT_CURRENCY = os.getenv("IB_OPTION_CURRENCY", "USD")
@@ -166,7 +167,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--ruleset", type=Path, required=True,
                         help="Path to the ruleset JSON to use (required)")
-    parser.add_argument("--symbol", help="Only inspect this underlying; default is all portfolio underlyings")
+    parser.add_argument("--symbol", "--ticker", help="Only inspect this underlying; default is all portfolio underlyings")
     parser.add_argument("--host", default=DEFAULT_HOST)
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--client-id", type=int, default=DEFAULT_CLIENT_ID)
@@ -209,7 +210,8 @@ def parse_args() -> argparse.Namespace:
 
 def connect(args: argparse.Namespace) -> IB:
     ib = IB()
-    ib.connect(args.host, args.port, clientId=args.client_id, timeout=8)
+    client_id = connect_with_client_id_retry(ib, args.host, args.port, args.client_id, timeout=8)
+    print(f"Connected to IBKR with client ID {client_id}.")
     ib.reqMarketDataType(args.market_data_type)
     return ib
 

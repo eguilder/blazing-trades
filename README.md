@@ -53,6 +53,20 @@ Install `openpyxl` separately if you want Excel output from `pl_report.py`.
 IBKR tools need TWS or IB Gateway with API access enabled. The OPEX pipeline
 uses Yahoo Finance, and the backtest and optimizer work from local files.
 
+When TWS or Gateway reports an occupied client ID, the IBKR scripts try the
+next ID automatically. The configured ID is the starting point.
+`IB_CLIENT_ID_ATTEMPTS` sets the maximum number of attempts (default `10`).
+
+| Script | Starting client ID | Environment override |
+|---|---:|---|
+| `greeks_service.py` | 777 | `IB_CLIENT_ID` |
+| `ibkr_option_greeks.py` | 778 | `IB_OPTION_GREEKS_CLIENT_ID` |
+| `max_pain_ibkr.py` | 779 | `IB_MAX_PAIN_CLIENT_ID` |
+| `short_strangle_spot_check.py` | 780 | `IB_STRANGLE_CLIENT_ID` |
+| `short_strangle_watchlist.py` | 781 | `IB_WATCHLIST_CLIENT_ID` |
+| `ibkr_historical.py` | 782 | `IB_HISTORICAL_CLIENT_ID` |
+| `short_strangle_service.py` | 783 | `IB_STRANGLE_SERVICE_CLIENT_ID` |
+
 The standalone HTML pages use Plotly from a CDN and read their inputs through
 file pickers. The short-strangle dashboard’s Backtest tab also loads files
 directly from `data/`. Download ticker history with `ibkr_historical.py` and keep
@@ -156,11 +170,10 @@ py -3.14 -m pip install -r requirements.txt
 py -3.14 .\greeks_service.py
 ```
 
-If IBKR reports that the client id is already in use, start the service with a
-different id:
+To choose a different starting client ID, set `IB_CLIENT_ID`:
 
 ```powershell
-$env:IB_CLIENT_ID = "778"
+$env:IB_CLIENT_ID = "784"
 py -3.14 .\greeks_service.py
 ```
 
@@ -199,8 +212,8 @@ include `1m`, `5m`, `15m`, `30m`, `1h`, `2h`, `4h`, `8h`, and `1d`.
 
 TWS or IB Gateway must be running with API access enabled. Delayed data is the
 default, and regular trading hours are used unless `--include-extended-hours`
-is supplied. The historical downloader uses client ID `782` by default. Set
-`--client-id` or `IB_HISTORICAL_CLIENT_ID` if you run multiple downloads at once.
+is supplied. The historical downloader starts at client ID `782` by default.
+Use `--client-id` or `IB_HISTORICAL_CLIENT_ID` to choose another starting ID.
 
 ```powershell
 py -3 .\ibkr_historical.py MPWR 1y 1d --output .\data\mpwr_1d.csv
@@ -353,10 +366,11 @@ labels whether it used bid/ask mids or a last/close fallback.
 
 ```powershell
 py -3 .\short_strangle_spot_check.py --ruleset .\data\short_strangle_rules.json
-py -3 .\short_strangle_spot_check.py --ruleset .\data\short_strangle_rules.json --symbol AAPL --market-data-type 3
+py -3 .\short_strangle_spot_check.py --ruleset .\data\short_strangle_rules.json --ticker AAPL --market-data-type 3
 ```
 
-The spot-check requires an explicit `--ruleset PATH` on every invocation. The
+The spot-check requires an explicit `--ruleset PATH` on every invocation.
+Use `--ticker` or `--symbol` to limit it to one underlying. The
 text-mode backtester also accepts `--ruleset PATH`; if omitted, it uses the
 repository ruleset or the file selected by `SHORT_STRANGLE_RULESET`.
 
@@ -488,15 +502,14 @@ Open [Positions](http://127.0.0.1:8088/) or go directly to
 | Option | Default | Purpose |
 |---|---|---|
 | `--web-port` | `8088` | HTTP port for the dashboard |
-| `--host`, `--port`, `--client-id` | `127.0.0.1`, `7496`, `783` | TWS or Gateway API connection. Use a distinct client ID for each dashboard instance. |
+| `--host`, `--port`, `--client-id` | `127.0.0.1`, `7496`, `783` | TWS or Gateway API connection and preferred client ID. |
 | `--market-data-type` | `4` (delayed-frozen) | Use `1` for live, `2` for frozen, or `3` for delayed quotes. |
 | `--ruleset` | `data/short_strangle_rules.json` | Initial Positions ruleset |
 | `--account`, `--symbol` | All accounts and symbols | Limit the Positions view |
 | `--debug` | Off | Log connection, position retrieval, option quote batches, decisions, and total refresh time |
 
-Use `IB_STRANGLE_SERVICE_CLIENT_ID` to set the dashboard's client ID separately
-from the standalone spot check. The dashboard also accepts the legacy
-`IB_STRANGLE_CLIENT_ID` override if its own variable is unset.
+Use `IB_STRANGLE_SERVICE_CLIENT_ID` to set the dashboard's starting client ID.
+`IB_STRANGLE_CLIENT_ID` applies to the standalone spot check.
 
 #### Positions
 

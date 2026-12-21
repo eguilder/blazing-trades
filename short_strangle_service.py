@@ -22,6 +22,7 @@ from flask import Flask, Response, abort, jsonify, request
 # The spot-check module sets up the asyncio event loop required by ib_insync.
 import short_strangle_spot_check as check
 from ib_insync import ComboLeg, Contract, MarketOrder, RequestError
+from ibkr_connection import ClientIdInUseError, connect_with_client_id_retry, preferred_client_id
 from ibkr_option_greeks import extrinsic_premium, option_premium, safe_int
 
 
@@ -42,8 +43,8 @@ def add_spot_check_arguments(parser: argparse.ArgumentParser, default_ruleset: P
     parser.add_argument("--host", default=check.DEFAULT_HOST)
     parser.add_argument("--port", type=int, default=check.DEFAULT_PORT)
     parser.add_argument("--client-id", type=int,
-                        default=int(os.getenv("IB_STRANGLE_SERVICE_CLIENT_ID", os.getenv("IB_STRANGLE_CLIENT_ID", "783"))),
-                        help="IBKR client ID, unique per connection (default: %(default)s)")
+                        default=preferred_client_id("IB_STRANGLE_SERVICE_CLIENT_ID"),
+                        help="First IBKR client ID to try (default: %(default)s)")
     parser.add_argument("--exchange", default=check.DEFAULT_EXCHANGE, help="Option exchange fallback")
     parser.add_argument("--stock-exchange", default=check.DEFAULT_STOCK_EXCHANGE)
     parser.add_argument("--currency", default=check.DEFAULT_CURRENCY)
@@ -998,10 +999,13 @@ def create_app(args):
         for attempt in range(2):
             reusing_session = ib.isConnected()
             if reusing_session:
-                LOGGER.debug("Reusing IBKR session for client %s", config.client_id)
+                LOGGER.debug("Reusing IBKR session for client %s", ib.client.clientId)
             else:
                 progress(f"Connecting to IBKR at {config.host}:{config.port} · client {config.client_id}")
-                ib.connect(config.host, config.port, clientId=config.client_id, timeout=8, readonly=True)
+                client_id = connect_with_client_id_retry(
+                    ib, config.host, config.port, config.client_id, timeout=8, readonly=True
+                )
+                LOGGER.debug("Connected to IBKR with client ID %s", client_id)
                 ib.reqMarketDataType(config.market_data_type)
             try:
                 snapshot, reviewed = collect_live(ib, config, progress, publish_positions,
@@ -1059,12 +1063,12 @@ def create_app(args):
                          time.monotonic() - started, len(snapshot["reviews"]), len(snapshot["warnings"]))
         except Exception as exc:
             app.logger.exception("Portfolio refresh failed")
-            message = (
-                f"IBKR connection failed at {args.host}:{args.port}. Check TWS or Gateway and confirm client ID {args.client_id} is available."
-                if isinstance(exc, (ConnectionError, OSError, TimeoutError))
-                else str(exc) if isinstance(exc, ValueError)
-                else "Portfolio refresh failed. See the service log for details."
-            )
+            if isinstance(exc, (ClientIdInUseError, ValueError)):
+                message = str(exc)
+            elif isinstance(exc, OSError):
+                message = f"IBKR connection failed at {args.host}:{args.port}. Check TWS or Gateway."
+            else:
+                message = "Portfolio refresh failed. See the service log for details."
             with lock:
                 update_state(status="error", message=message)
             return

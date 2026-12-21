@@ -19,6 +19,7 @@ from typing import Iterable
 asyncio.set_event_loop(asyncio.new_event_loop())
 
 from ib_insync import IB, Option, Stock  # noqa: E402
+from ibkr_connection import connect_with_client_id_retry, preferred_client_id
 from short_strangle_rules import is_monthly_expiry
 
 TRADING_CLASS_BY_SYMBOL = {
@@ -123,7 +124,7 @@ the mean strike.
                         help="TWS/Gateway host (default: %(default)s)")
     parser.add_argument("--port", type=int, default=int(os.getenv("IB_PORT", "7496")),
                         help="TWS/Gateway API port (default: %(default)s)")
-    parser.add_argument("--client-id", type=int, default=int(os.getenv("IB_MAX_PAIN_CLIENT_ID", "779")),
+    parser.add_argument("--client-id", type=int, default=preferred_client_id("IB_MAX_PAIN_CLIENT_ID"),
                         help="IBKR API client id (default: %(default)s)")
     parser.add_argument("--exchange", default=os.getenv("IB_OPTION_EXCHANGE", "SMART"),
                         help="IBKR exchange for the underlying and options (default: SMART)")
@@ -162,7 +163,7 @@ def normalize_expiration(value: str) -> str:
 
 def connect(args: argparse.Namespace) -> IB:
     ib = IB()
-    ib.connect(args.host, args.port, clientId=args.client_id, timeout=8)
+    connect_with_client_id_retry(ib, args.host, args.port, args.client_id, timeout=8)
     ib.reqMarketDataType(args.market_data_type)
     return ib
 

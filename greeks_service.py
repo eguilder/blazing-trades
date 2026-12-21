@@ -10,6 +10,7 @@ asyncio.set_event_loop(loop)
 
 from flask import Flask, request, jsonify
 from ib_insync import *
+from ibkr_connection import connect_with_client_id_retry, preferred_client_id
 
 # -----------------------------------------------------------------------------
 # CONFIG
@@ -17,7 +18,7 @@ from ib_insync import *
 
 IB_HOST = os.getenv("IB_HOST", "127.0.0.1")
 IB_PORT = int(os.getenv("IB_PORT", "7496"))
-IB_CLIENT_ID = int(os.getenv("IB_CLIENT_ID", "777"))
+IB_CLIENT_ID = preferred_client_id("IB_CLIENT_ID")
 
 CACHE_SECONDS = 300
 
@@ -104,16 +105,12 @@ def connect_ib():
 
     print("Connecting to IBKR...")
 
-    ib.connect(
-        IB_HOST,
-        IB_PORT,
-        clientId=IB_CLIENT_ID
-    )
+    client_id = connect_with_client_id_retry(ib, IB_HOST, IB_PORT, IB_CLIENT_ID)
 
     # delayed data
     ib.reqMarketDataType(3)
 
-    print("Connected")
+    print(f"Connected to IBKR with client ID {client_id}.")
 
 
 # -----------------------------------------------------------------------------

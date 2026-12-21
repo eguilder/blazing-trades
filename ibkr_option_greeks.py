@@ -15,11 +15,12 @@ from collections import defaultdict
 asyncio.set_event_loop(asyncio.new_event_loop())
 
 from ib_insync import IB, Stock
+from ibkr_connection import connect_with_client_id_retry, preferred_client_id
 
 
 DEFAULT_HOST = os.getenv('IB_HOST', '127.0.0.1')
 DEFAULT_PORT = int(os.getenv('IB_PORT', '7496'))
-DEFAULT_CLIENT_ID = int(os.getenv('IB_OPTION_GREEKS_CLIENT_ID', '778'))
+DEFAULT_CLIENT_ID = preferred_client_id('IB_OPTION_GREEKS_CLIENT_ID')
 DEFAULT_CLIENT_ID_ATTEMPTS = int(os.getenv('IB_CLIENT_ID_ATTEMPTS', '10'))
 DEFAULT_CONNECT_TIMEOUT = float(os.getenv('IB_CONNECT_TIMEOUT', '4'))
 DEFAULT_OPTION_EXCHANGE = os.getenv('IB_OPTION_EXCHANGE', 'SMART')
@@ -103,60 +104,13 @@ def ticker_price_candidates(ticker):
 
 
 def connect_ib(host, port, client_id, client_id_attempts=10, connect_timeout=4):
-    attempted = set()
-    base_id = client_id
-    attempts = max(1, client_id_attempts)
-    last_exception = None
-
-    for offset in range(attempts):
-        attempt_id = base_id + offset
-        if attempt_id in attempted:
-            continue
-        attempted.add(attempt_id)
-
-        ib = IB()
-        ib_errors = []
-
-        def record_ib_error(req_id, error_code, error_string, contract=None):
-            ib_errors.append((error_code, error_string))
-
-        ib.errorEvent += record_ib_error
-        try:
-            ib.connect(host, port, clientId=attempt_id, timeout=connect_timeout)
-            # Type 3 explicitly requests delayed data.  If delayed data is
-            # unavailable for an instrument, IB returns model Greeks but no
-            # quote fields.  Prefer live data and allow callers to override it
-            # with IB_MARKET_DATA_TYPE=2/3/4 when needed.
-            ib.reqMarketDataType(DEFAULT_MARKET_DATA_TYPE)
-            print(f'Connected to IBKR with client id {attempt_id}.')
-            return ib
-        except Exception as exc:
-            last_exception = exc
-            message = ' '.join(
-                [str(exc)]
-                + [f'{code}: {text}' for code, text in ib_errors]
-            ).lower()
-            client_id_in_use = (
-                any(code == 326 for code, _ in ib_errors)
-                or 'client id is already in use' in message
-                or 'already in use' in message
-            )
-
-            if client_id_in_use:
-                print(f'Client id {attempt_id} already in use, trying next id...')
-                continue
-            raise RuntimeError(
-                f'Unable to connect to IBKR on {host}:{port} with client id {attempt_id}.'
-            ) from exc
-        finally:
-            ib.errorEvent -= record_ib_error
-            if not ib.isConnected():
-                ib.disconnect()
-
-    raise RuntimeError(
-        f'Unable to connect to IBKR on {host}:{port}: all client ids '
-        f'{base_id}..{base_id+attempts-1} failed.'
-    ) from last_exception
+    ib = IB()
+    connected_id = connect_with_client_id_retry(
+        ib, host, port, client_id, timeout=connect_timeout, attempts=client_id_attempts
+    )
+    ib.reqMarketDataType(DEFAULT_MARKET_DATA_TYPE)
+    print(f'Connected to IBKR with client ID {connected_id}.')
+    return ib
 
 
 def fetch_option_positions(ib):
