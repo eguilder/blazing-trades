@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         DeGiro Options Month Buttons
 // @namespace    https://github.com/eguilder/blazing-trades
-// @version      1.3.2
+// @version      1.3.3
 // @description  Quick month selection buttons and option spread visuals for the DeGiro options chain
 // @match        https://trader.degiro.nl/*
 // @updateURL    https://raw.githubusercontent.com/eguilder/blazing-trades/main/DeGiro-Options-Month-Buttons.user.js
@@ -183,7 +183,7 @@
             const callLongStrikes = longLegs
                 .filter(({ right }) => right === 'C')
                 .map(({ strike }) => strike);
-            const spot = marketData[ticker] && Number(marketData[ticker].spot);
+            const spot = marketData[ticker]?.spot;
             // For a condor, use the protective long put and long call as the
             // actual range endpoints. There is no useful range outside those
             // strikes, and spot should be positioned proportionately within

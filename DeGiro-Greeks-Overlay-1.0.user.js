@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         DeGiro Greeks Overlay
 // @namespace    https://github.com/eguilder/blazing-trades
-// @version      1.5.12
+// @version      1.5.13
 // @description  Show option Greeks from local IBKR service
 // @match        https://trader.degiro.nl/trader/*
 // @grant        GM_xmlhttpRequest
@@ -197,6 +197,7 @@
 
         return JSON.stringify(
             positions.map(position => ({
+                rowId: position.rowId,
                 underlying: position.underlying,
                 expiry: position.expiry,
                 strike: position.strike,
@@ -299,8 +300,8 @@
 
     function formatGreek(value) {
 
-        return value != null
-            ? Number(value).toFixed(3)
+        return Number.isFinite(value)
+            ? value.toFixed(3)
             : '-';
     }
 
@@ -578,8 +579,7 @@
             + `<div style="padding-top:4px;">${content}</div></details>`;
     }
 
-    function getComboDeltas(positions, greeks) {
-        const deltaByRow = new Map(greeks.map(row => [String(row.rowId), row.delta]));
+    function getComboDeltas(positions, greeksByRowId) {
         const combos = new Map();
         for (const { rowId, underlying, right, strike, expiry, qty } of positions) {
             const date = `${expiry.slice(0, 4)}-${expiry.slice(4, 6)}-${expiry.slice(6)}`;
@@ -588,7 +588,7 @@
             const contract = `${right}${strike}`;
             const leg = legs.get(contract) || { qty: 0, delta: null };
             leg.qty += qty;
-            const delta = deltaByRow.get(rowId);
+            const delta = greeksByRowId.get(rowId)?.delta;
             if (Number.isFinite(delta)) leg.delta = delta;
             legs.set(contract, leg);
             combos.set(combo, legs);
@@ -632,12 +632,15 @@
         return change > 0 ? '#4ade80' : '#f87171';
     }
 
-    function sumAvailableAmounts(amounts) {
-        const available = amounts.filter(Number.isFinite);
-        return {
-            total: available.length ? available.reduce((sum, amount) => sum + amount, 0) : null,
-            partial: available.length > 0 && available.length < amounts.length
-        };
+    function sumCompleteAmounts(amounts) {
+        return amounts.length && amounts.every(Number.isFinite)
+            ? amounts.reduce((sum, amount) => sum + amount, 0)
+            : null;
+    }
+
+    function addPositionValue(totals, ticker, value) {
+        const total = Object.hasOwn(totals, ticker) ? totals[ticker] : 0;
+        totals[ticker] = total != null && Number.isFinite(value) ? total + value : null;
     }
 
     function showLoading() {
@@ -668,10 +671,7 @@
         const bar = ensurePanel();
         rememberSummarySections(bar);
 
-        const thetaColor =
-            totalTheta < 0
-                ? '#f87171'
-                : '#4ade80';
+        const thetaColor = changeColor(totalTheta);
 
         const thetaLines =
             Object.entries(thetaByTicker)
@@ -680,15 +680,10 @@
                 )
                 .map(([ticker, theta]) => {
 
-                    const color =
-                        theta >= 0
-                            ? '#4ade80'
-                            : '#f87171';
-
                     return `<div style="display:flex; justify-content:space-between; gap:16px;">`
                         + `<span style="color:#94a3b8;">${ticker}</span>`
-                        + `<span style="color:${color}; font-weight:bold;">`
-                        + `${theta.toFixed(2)}`
+                        + `<span style="color:${changeColor(theta)}; font-weight:bold;">`
+                        + `${theta == null ? '&mdash;' : theta.toFixed(2)}`
                         + `</span>`
                         + `</div>`;
                 })
@@ -708,15 +703,10 @@
                 )
                 .map(([ticker, syntheticShares]) => {
 
-                    const color =
-                        syntheticShares >= 0
-                            ? '#4ade80'
-                            : '#f87171';
-
                     return `<div style="display:flex; justify-content:space-between; gap:16px;">`
                         + `<span style="color:#94a3b8;">${ticker}</span>`
-                        + `<span style="color:${color}; font-weight:bold;">`
-                        + `${syntheticShares.toFixed(1)} shares`
+                        + `<span style="color:${changeColor(syntheticShares)}; font-weight:bold;">`
+                        + `${syntheticShares == null ? '&mdash;' : `${syntheticShares.toFixed(1)} shares`}`
                         + `</span>`
                         + `</div>`;
                 })
@@ -729,15 +719,10 @@
                 )
                 .map(([ticker, premium]) => {
 
-                    const color =
-                        premium >= 0
-                            ? '#4ade80'
-                            : '#f87171';
-
                     return `<div style="display:flex; justify-content:space-between; gap:16px;">`
                         + `<span style="color:#94a3b8;">${ticker}</span>`
-                        + `<span style="color:${color}; font-weight:bold;">`
-                        + `€${premium.toFixed(2)}`
+                        + `<span style="color:${changeColor(premium)}; font-weight:bold;">`
+                        + `${premium == null ? '&mdash;' : `€${premium.toFixed(2)}`}`
                         + `</span>`
                         + `</div>`;
                 })
@@ -778,7 +763,7 @@
             .sort(([left], [right]) => left.localeCompare(right))
             .map(([ticker, volatility]) => `<div style="display:flex; justify-content:space-between; gap:16px;">`
                 + `<span style="color:#94a3b8;">${ticker}</span>`
-                + `<span style="font-weight:bold; color:#e2e8f0;">${(volatility * 100).toFixed(1)}%</span></div>`)
+                + `<span style="font-weight:bold; color:#e2e8f0;">${volatility == null ? '&mdash;' : `${(volatility * 100).toFixed(1)}%`}</span></div>`)
             .join('');
 
         const syntheticValues = Object.entries(deltaByTicker)
@@ -787,8 +772,8 @@
                 const market = marketByTicker[ticker];
                 return {
                     ticker,
-                    value: market?.spot == null ? null : syntheticShares * market.spot,
-                    change: market?.change == null ? null : syntheticShares * market.change
+                    value: syntheticShares == null || market?.spot == null ? null : syntheticShares * market.spot,
+                    change: syntheticShares == null || market?.change == null ? null : syntheticShares * market.change
                 };
             });
 
@@ -803,10 +788,8 @@
             }).join('')
             + `</div>`;
 
-        const { total: totalValue, partial: partialValue } = sumAvailableAmounts(syntheticValues.map(row => row.value));
-        const { total: totalChange, partial: partialChange } = sumAvailableAmounts(syntheticValues.map(row => row.change));
-        const totalLabel = partialValue ? 'Net Synthetic Value (partial)' : 'Net Synthetic Value';
-        const changeLabel = partialChange ? 'Total Day Change (partial)' : 'Total Day Change';
+        const totalValue = sumCompleteAmounts(syntheticValues.map(row => row.value));
+        const totalChange = sumCompleteAmounts(syntheticValues.map(row => row.change));
         const totalColor = netSyntheticValueColor(totalValue);
 
         const timestamp =
@@ -824,7 +807,7 @@
         const portfolioTheta =
             `<div style="display:flex; justify-content:space-between; gap:16px; margin-bottom:8px;">`
             + `<span style="color:#94a3b8;">Portfolio &Theta;</span>`
-            + `<span style="color:${thetaColor}; font-weight:bold;">${totalTheta.toFixed(2)}</span></div>`;
+            + `<span style="color:${thetaColor}; font-weight:bold;">${totalTheta == null ? '&mdash;' : totalTheta.toFixed(2)}</span></div>`;
 
         bar.innerHTML =
             `<div style="min-height:0; overflow-y:auto;">`
@@ -844,10 +827,10 @@
             + `</div>`
             + `<div style="flex-shrink:0; border-top:1px solid #334155; margin-top:8px; padding-top:6px;">`
             + `<div style="display:flex; justify-content:space-between; gap:16px;">`
-            + `<span style="color:#94a3b8;">${totalLabel}</span>`
+            + `<span style="color:#94a3b8;">Net Synthetic Value</span>`
             + `<span style="color:${totalColor}; font-weight:bold; white-space:nowrap;">${totalValue == null ? '&mdash;' : euroFormat.format(totalValue)}</span></div>`
             + `<div style="display:flex; justify-content:space-between; gap:16px;">`
-            + `<span style="color:#94a3b8;">${changeLabel}</span>`
+            + `<span style="color:#94a3b8;">Total Day Change</span>`
             + `<span style="color:${changeColor(totalChange)}; font-weight:bold; white-space:nowrap;">${totalChange == null ? '&mdash;' : euroChangeFormat.format(totalChange)}</span></div>`
             + `<div style="color:#475569; font-size:11px; text-align:right;">Updated ${timestamp}</div></div>`;
     }
@@ -859,7 +842,6 @@
     let isRendering = false;
     let cachedGreeks = null;
     let cachedSignature = null;
-    let cacheLocked = false;
     let fetchedAt = null;
 
     function renderGreeks(greeks) {
@@ -871,38 +853,17 @@
         const currentPositions =
             getPositions();
 
-        const currentPositionsByRowId =
-            new Map(
-                currentPositions.map(position => [
-                    position.rowId,
-                    position
-                ])
-            );
+        const greeksByRowId = new Map(greeks.map(row => [String(row.rowId), row]));
 
-        let totalTheta = 0;
         const thetaByTicker = {};
         const deltaByTicker = {};
         const premiumByTicker = {};
         const marketByTicker = {};
         const positionVolByTicker = {};
-        let rendered = 0;
+        const shortLegCount = {};
 
-        greeks.forEach((g, idx) => {
-
-            const position =
-                currentPositionsByRowId.get(
-                    String(g.rowId)
-                ) ||
-                currentPositions[idx];
-
-            if (!position || !position.row.isConnected) {
-                console.warn(
-                    'Skipping detached Greeks row:',
-                    g
-                );
-
-                return;
-            }
+        for (const position of currentPositions) {
+            const g = greeksByRowId.get(position.rowId) || {};
 
             const cells =
                 ensureCells(
@@ -924,40 +885,13 @@
                     g.theta
                 );
 
-            const ticker = g.underlying || position.underlying;
-
-            if (g.positionTheta != null) {
-
-                totalTheta +=
-                    g.positionTheta;
-
-                thetaByTicker[ticker] =
-                    (thetaByTicker[ticker] || 0)
-                    + g.positionTheta;
-            }
-
-            if (g.positionDelta != null) {
-
-                deltaByTicker[ticker] =
-                    (deltaByTicker[ticker] || 0)
-                    + g.positionDelta;
-            }
-
-            if (g.positionPremium != null) {
-
-                premiumByTicker[ticker] =
-                    (premiumByTicker[ticker] || 0)
-                    + g.positionPremium;
-            }
-
-            if (
-                Number(position.qty) < 0 &&
-                Number.isFinite(Number(g.impliedVolatility))
-            ) {
-                const current = positionVolByTicker[ticker] || { total: 0, count: 0 };
-                current.total += Number(g.impliedVolatility);
-                current.count += 1;
-                positionVolByTicker[ticker] = current;
+            const ticker = position.underlying;
+            addPositionValue(thetaByTicker, ticker, g.positionTheta);
+            addPositionValue(deltaByTicker, ticker, g.positionDelta);
+            addPositionValue(premiumByTicker, ticker, g.positionPremium);
+            if (position.qty < 0) {
+                addPositionValue(positionVolByTicker, ticker, g.impliedVolatility);
+                shortLegCount[ticker] = (shortLegCount[ticker] || 0) + 1;
             }
 
             const market = marketByTicker[ticker] || { spot: null, change: null, iv: null };
@@ -973,18 +907,12 @@
                 market.spot = spot;
                 market.spotIsLive = explicitSpot && g.underlyingSpotIsLive === true;
             }
-            if (Number.isFinite(Number(g.historicalVolatility))) market.hv = Number(g.historicalVolatility);
-            if (Number.isFinite(Number(g.underlyingImpliedVolatility))) {
-                market.iv = Number(g.underlyingImpliedVolatility);
-            } else if (market.iv == null && Number.isFinite(Number(g.impliedVolatility))) {
-                market.iv = Number(g.impliedVolatility);
-            }
+            if (Number.isFinite(g.historicalVolatility)) market.hv = g.historicalVolatility;
+            if (Number.isFinite(g.underlyingImpliedVolatility)) market.iv = g.underlyingImpliedVolatility;
             marketByTicker[ticker] = market;
+        }
 
-            rendered += 1;
-        });
-
-        if (rendered > 0) {
+        if (currentPositions.length) {
 
             for (const [ticker, market] of Object.entries(marketByTicker)) {
                 completeSpotChange(ticker, market);
@@ -992,14 +920,14 @@
 
             const averagePositionVolByTicker = Object.fromEntries(
                 Object.entries(positionVolByTicker)
-                    .map(([ticker, values]) => [ticker, values.total / values.count])
+                    .map(([ticker, value]) => [ticker, value == null ? null : value / shortLegCount[ticker]])
             );
 
             showSummary(
-                totalTheta,
+                sumCompleteAmounts(Object.values(thetaByTicker)),
                 deltaByTicker,
                 thetaByTicker,
-                getComboDeltas(currentPositions, greeks),
+                getComboDeltas(currentPositions, greeksByRowId),
                 premiumByTicker,
                 marketByTicker,
                 averagePositionVolByTicker
@@ -1011,10 +939,10 @@
 
         isRendering = false;
 
-        return rendered > 0;
+        return currentPositions.length > 0;
     }
 
-    function scheduleRenderGreeks(greeks) {
+    function scheduleRenderGreeks(greeks, signature) {
 
         if (renderFrame) {
             return;
@@ -1025,6 +953,11 @@
                 () => {
 
                     renderFrame = null;
+
+                    if (getPositionsSignature(getPositions()) !== signature) {
+                        refresh();
+                        return;
+                    }
 
                     try {
 
@@ -1092,11 +1025,13 @@
             greeks
         );
 
+        const returnedRows = new Set(greeks.map(row => String(row.rowId)));
         const completeGreeks =
             greeks.length === positions.length &&
+            positions.every(position => returnedRows.has(position.rowId)) &&
             greeks.every(g =>
-                Number.isFinite(Number(g.delta)) &&
-                Number.isFinite(Number(g.theta))
+                Number.isFinite(g.delta) &&
+                Number.isFinite(g.theta)
             );
 
         cachedGreeks = completeGreeks
@@ -1105,8 +1040,6 @@
         cachedSignature = completeGreeks
             ? signature
             : null;
-        cacheLocked = completeGreeks;
-
         fetchedAt = new Date();
 
         if (completeGreeks) {
@@ -1114,7 +1047,7 @@
         }
 
         scheduleRenderGreeks(
-            greeks
+            greeks, signature
         );
 
         if (!completeGreeks) {
@@ -1140,35 +1073,20 @@
         const positions = getPositions();
 
         if (!positions.length) {
+            document.getElementById('tm-greeks-summary')?.remove();
             return;
-        }
-
-        // Once a complete response exists, DOM churn from the DeGiro SPA
-        // must not trigger another request until the cache has expired.
-        if (cacheLocked && cachedGreeks) {
-            if (
-                fetchedAt &&
-                Date.now() - fetchedAt.getTime() < CACHE_TTL_MS
-            ) {
-                scheduleRenderGreeks(
-                    cachedGreeks
-                );
-                return;
-            }
-
-            cacheLocked = false;
-            cachedGreeks = null;
-            cachedSignature = null;
         }
 
         const signature = getPositionsSignature(positions);
 
         if (
             cachedGreeks &&
-            cachedSignature === signature
+            cachedSignature === signature &&
+            fetchedAt &&
+            Date.now() - fetchedAt.getTime() < CACHE_TTL_MS
         ) {
             scheduleRenderGreeks(
-                cachedGreeks
+                cachedGreeks, signature
             );
 
             return;
@@ -1176,6 +1094,7 @@
 
         // The portfolio changed. The old result must not prevent the new
         // signature from being fetched in the delayed part below.
+        if (cachedSignature && cachedSignature !== signature) showLoading();
         cachedGreeks = null;
         cachedSignature = null;
 
@@ -1193,7 +1112,7 @@
 
                     if (cachedGreeks) {
                         scheduleRenderGreeks(
-                            cachedGreeks
+                            cachedGreeks, cachedSignature
                         );
 
                         return;
