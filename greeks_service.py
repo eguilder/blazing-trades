@@ -50,9 +50,33 @@ UNDERLYINGS = {
         "premiumMultiplier": 100
     },
 
+    "DSM": {
+        "symbol": "DSFIR",
+        "tradingClass": "DSM",
+        "exchange": "FTA",
+        "multiplier": 100,
+        "premiumMultiplier": 100
+    },
+
+    "IMD": {
+        "symbol": "IMCD",
+        "tradingClass": "IMD",
+        "exchange": "FTA",
+        "multiplier": 100,
+        "premiumMultiplier": 100
+    },
+
     "ING": {
         "symbol": "ING",
         "tradingClass": "ING",
+        "exchange": "FTA",
+        "multiplier": 100,
+        "premiumMultiplier": 100
+    },
+
+    "MT": {
+        "symbol": "MT",
+        "tradingClass": "MT",
         "exchange": "FTA",
         "multiplier": 100,
         "premiumMultiplier": 100
