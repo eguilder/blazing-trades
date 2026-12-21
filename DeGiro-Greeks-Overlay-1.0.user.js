@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         DeGiro Greeks Overlay
 // @namespace    https://github.com/eguilder/blazing-trades
-// @version      1.5.4
+// @version      1.5.5
 // @description  Show option Greeks from local IBKR service
 // @match        https://trader.degiro.nl/trader/*
 // @grant        GM_xmlhttpRequest
@@ -555,6 +555,31 @@
             + `<div style="padding-top:4px;">${content}</div></details>`;
     }
 
+    function getComboDeltas(positions, greeks) {
+        const deltaByRow = new Map(greeks.map(row => [String(row.rowId), row.delta]));
+        const totals = new Map();
+        for (const { rowId, underlying, expiry, qty } of positions) {
+            const date = `${expiry.slice(0, 4)}-${expiry.slice(4, 6)}-${expiry.slice(6)}`;
+            const combo = `${underlying} ${date}`;
+            const total = totals.has(combo) ? totals.get(combo) : 0;
+            const delta = deltaByRow.get(rowId);
+            totals.set(combo, total != null && Number.isFinite(delta) && Number.isFinite(qty)
+                ? total + delta * qty
+                : null);
+        }
+        return totals;
+    }
+
+    function comboDeltaColor(delta) {
+        if (delta == null) return '#94a3b8';
+        // Remove floating-point noise at the color thresholds.
+        const magnitude = Number(Math.abs(delta).toFixed(12));
+        if (magnitude > 0.35) return '#f87171';
+        if (magnitude > 0.25) return '#fb923c';
+        if (magnitude >= 0.16) return '#4ade80';
+        return '#60a5fa';
+    }
+
     function showLoading() {
 
         const bar = ensurePanel();
@@ -574,6 +599,7 @@
         totalTheta,
         deltaByTicker,
         thetaByTicker,
+        comboDeltas,
         premiumByTicker,
         marketByTicker,
         positionVolByTicker
@@ -607,6 +633,13 @@
                         + `</div>`;
                 })
                 .join('');
+
+        const comboDeltaLines = [...comboDeltas]
+            .sort(([left], [right]) => left.localeCompare(right))
+            .map(([combo, delta]) => `<div style="display:flex; justify-content:space-between; gap:16px;">`
+                + `<span style="color:#94a3b8;">${combo}</span>`
+                + `<span style="color:${comboDeltaColor(delta)}; font-weight:bold;">${formatGreek(delta)}</span></div>`)
+            .join('');
 
         const deltaLines =
             Object.entries(deltaByTicker)
@@ -725,6 +758,7 @@
             + `</div>`
             + portfolioTheta
             + summarySection('theta', 'Theta by Ticker', thetaLines)
+            + summarySection('delta', 'Delta by Ticker', comboDeltaLines)
             + summarySection('premium', 'Premium by Ticker', premiumLines)
             + summarySection('iv', 'Implied Volatility', ivLines)
             + summarySection('position-volatility', 'Positions Volatility', positionVolLines)
@@ -881,6 +915,7 @@
                 totalTheta,
                 deltaByTicker,
                 thetaByTicker,
+                getComboDeltas(currentPositions, greeks),
                 premiumByTicker,
                 marketByTicker,
                 averagePositionVolByTicker
