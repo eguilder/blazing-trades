@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         DeGiro Greeks Overlay
 // @namespace    https://github.com/eguilder/blazing-trades
-// @version      1.5.2
+// @version      1.5.3
 // @description  Show option Greeks from local IBKR service
 // @match        https://trader.degiro.nl/trader/*
 // @grant        GM_xmlhttpRequest
@@ -576,8 +576,7 @@
         thetaByTicker,
         premiumByTicker,
         marketByTicker,
-        positionVolByTicker,
-        deltaContractsByTicker
+        positionVolByTicker
     ) {
 
         const bar = ensurePanel();
@@ -690,11 +689,11 @@
                 + `<span style="font-weight:bold; color:#e2e8f0;">${(volatility * 100).toFixed(1)}%</span></div>`)
             .join('');
 
-        const syntheticValueLines = Object.entries(deltaContractsByTicker)
+        const syntheticValueLines = Object.entries(deltaByTicker)
             .sort(([left], [right]) => left.localeCompare(right))
-            .map(([ticker, deltaContracts]) => {
+            .map(([ticker, syntheticShares]) => {
                 const spot = marketByTicker[ticker]?.spot;
-                const value = spot == null ? null : deltaContracts * 100 * spot;
+                const value = spot == null ? null : syntheticShares * spot;
                 const color = value == null ? '#94a3b8' : value >= 0 ? '#4ade80' : '#f87171';
                 return `<div style="display:flex; justify-content:space-between; gap:16px;">`
                     + `<span style="color:#94a3b8;">${ticker}</span>`
@@ -767,7 +766,6 @@
         let totalTheta = 0;
         const thetaByTicker = {};
         const deltaByTicker = {};
-        const deltaContractsByTicker = {};
         const premiumByTicker = {};
         const marketByTicker = {};
         const positionVolByTicker = {};
@@ -829,11 +827,6 @@
                     + g.positionDelta;
             }
 
-            if (Number.isFinite(g.delta) && Number.isFinite(position.qty)) {
-                deltaContractsByTicker[ticker] =
-                    (deltaContractsByTicker[ticker] || 0) + g.delta * position.qty;
-            }
-
             if (g.positionPremium != null) {
 
                 premiumByTicker[ticker] =
@@ -889,8 +882,7 @@
                 thetaByTicker,
                 premiumByTicker,
                 marketByTicker,
-                averagePositionVolByTicker,
-                deltaContractsByTicker
+                averagePositionVolByTicker
             );
 
             window.__tmOptionMarketData = marketByTicker;
