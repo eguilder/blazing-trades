@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         DeGiro Greeks Overlay
 // @namespace    https://github.com/eguilder/blazing-trades
-// @version      1.5.6
+// @version      1.5.7
 // @description  Show option Greeks from local IBKR service
 // @match        https://trader.degiro.nl/trader/*
 // @grant        GM_xmlhttpRequest
@@ -529,7 +529,8 @@
 
             bar.style.maxHeight = 'calc(100vh - 20px - 3cm)';
             bar.style.boxSizing = 'border-box';
-            bar.style.overflowY = 'auto';
+            bar.style.display = 'flex';
+            bar.style.flexDirection = 'column';
 
             document.body.appendChild(
                 bar
@@ -723,17 +724,30 @@
                 + `<span style="font-weight:bold; color:#e2e8f0;">${(volatility * 100).toFixed(1)}%</span></div>`)
             .join('');
 
-        const syntheticValueLines = Object.entries(deltaByTicker)
+        const syntheticValues = Object.entries(deltaByTicker)
             .sort(([left], [right]) => left.localeCompare(right))
             .map(([ticker, syntheticShares]) => {
                 const spot = marketByTicker[ticker]?.spot;
-                const value = spot == null ? null : syntheticShares * spot;
+                return [ticker, spot == null ? null : syntheticShares * spot];
+            });
+
+        const syntheticValueLines = syntheticValues
+            .map(([ticker, value]) => {
                 const color = value == null ? '#94a3b8' : value >= 0 ? '#4ade80' : '#f87171';
                 return `<div style="display:flex; justify-content:space-between; gap:16px;">`
                     + `<span style="color:#94a3b8;">${ticker}</span>`
                     + `<span style="color:${color}; font-weight:bold;">${value == null ? '&mdash;' : euroFormat.format(value)}</span></div>`;
             })
             .join('');
+
+        const availableValues = syntheticValues.filter(([, value]) => value != null);
+        const totalValue = availableValues.length
+            ? availableValues.reduce((total, [, value]) => total + value, 0)
+            : null;
+        const totalLabel = totalValue != null && availableValues.length < syntheticValues.length
+            ? 'Total Synthetic Share Value (partial)'
+            : 'Total Synthetic Share Value';
+        const totalColor = totalValue == null ? '#94a3b8' : totalValue >= 0 ? '#4ade80' : '#f87171';
 
         const timestamp =
             fetchedAt
@@ -753,7 +767,8 @@
             + `<span style="color:${thetaColor}; font-weight:bold;">${totalTheta.toFixed(2)}</span></div>`;
 
         bar.innerHTML =
-            `<div style="margin-bottom:8px; font-weight:bold; color:#94a3b8;`
+            `<div style="min-height:0; overflow-y:auto;">`
+            + `<div style="margin-bottom:8px; font-weight:bold; color:#94a3b8;`
             + ` text-transform:uppercase; font-size:11px; letter-spacing:0.05em;">`
             + `Greeks Summary`
             + `</div>`
@@ -766,10 +781,12 @@
             + summarySection('spot', 'Spot Price / Change', marketLines)
             + summarySection('synthetic-shares', 'Synthetic Shares', deltaLines)
             + summarySection('synthetic-value', 'Synthetic Share Value', syntheticValueLines)
-            + `<div style="border-top:1px solid #334155; margin-top:8px; padding-top:6px;`
-            + ` color:#475569; font-size:11px; text-align:right;">`
-            + `Updated ${timestamp}`
-            + `</div>`;
+            + `</div>`
+            + `<div style="flex-shrink:0; border-top:1px solid #334155; margin-top:8px; padding-top:6px;">`
+            + `<div style="display:flex; justify-content:space-between; gap:16px; font-weight:bold;">`
+            + `<span>${totalLabel}</span>`
+            + `<span style="color:${totalColor}; white-space:nowrap;">${totalValue == null ? '&mdash;' : euroFormat.format(totalValue)}</span></div>`
+            + `<div style="color:#475569; font-size:11px; text-align:right;">Updated ${timestamp}</div></div>`;
     }
 
     let refreshTimer;
