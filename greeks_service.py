@@ -702,7 +702,7 @@ def greeks():
             )
             results.append(build_result(
                 row_id, key, underlying, c["multiplier"],
-                c.get("premiumMultiplier", 1 if underlying == "ADY" else c["multiplier"]),
+                c.get("premiumMultiplier", info["premiumMultiplier"]),
                 c["delta"],
                 c["theta"], c["gamma"], c["vega"],
                 c.get("impliedVolatility"),

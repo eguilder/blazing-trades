@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         DeGiro Greeks Overlay
 // @namespace    https://github.com/eguilder/blazing-trades
-// @version      1.5.5
+// @version      1.5.6
 // @description  Show option Greeks from local IBKR service
 // @match        https://trader.degiro.nl/trader/*
 // @grant        GM_xmlhttpRequest
@@ -36,6 +36,7 @@
 
     const API_URL = 'http://127.0.0.1:5000/greeks';
     const CACHE_TTL_MS = 5 * 60 * 1000;
+    const DELTA_REFERENCE_SHARES = 100;
     const collapsedSections = new Set();
     const euroFormat = new Intl.NumberFormat('nl-NL', { style: 'currency', currency: 'EUR' });
 
@@ -556,15 +557,15 @@
     }
 
     function getComboDeltas(positions, greeks) {
-        const deltaByRow = new Map(greeks.map(row => [String(row.rowId), row.delta]));
+        const deltaByRow = new Map(greeks.map(row => [String(row.rowId), row.positionDelta]));
         const totals = new Map();
-        for (const { rowId, underlying, expiry, qty } of positions) {
+        for (const { rowId, underlying, expiry } of positions) {
             const date = `${expiry.slice(0, 4)}-${expiry.slice(4, 6)}-${expiry.slice(6)}`;
             const combo = `${underlying} ${date}`;
             const total = totals.has(combo) ? totals.get(combo) : 0;
-            const delta = deltaByRow.get(rowId);
-            totals.set(combo, total != null && Number.isFinite(delta) && Number.isFinite(qty)
-                ? total + delta * qty
+            const shareDelta = deltaByRow.get(rowId);
+            totals.set(combo, total != null && Number.isFinite(shareDelta)
+                ? total + shareDelta / DELTA_REFERENCE_SHARES
                 : null);
         }
         return totals;

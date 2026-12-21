@@ -1,5 +1,8 @@
 import unittest
+from time import time
+from unittest.mock import patch
 
+import greeks_service
 from greeks_service import UNDERLYINGS, build_result, current_premium_price
 
 
@@ -19,6 +22,39 @@ class PremiumCalculationTests(unittest.TestCase):
     def test_ady_premium_quote_is_not_scaled_twice(self):
         self.assertEqual(UNDERLYINGS["ADY"]["multiplier"], 10)
         self.assertEqual(UNDERLYINGS["ADY"]["premiumMultiplier"], 10)
+
+    def test_ady_cached_position_uses_configured_premium_multiplier(self):
+        position = {
+            "rowId": "ady",
+            "underlying": "ADY",
+            "expiry": "20270115",
+            "strike": 880.0,
+            "right": "C",
+            "qty": -10,
+        }
+        key = greeks_service.cache_key("ADY", "20270115", 880.0, "C")
+        cached = {
+            key: {
+                "timestamp": time(),
+                "multiplier": 10,
+                "delta": 0.25,
+                "theta": -0.5,
+                "gamma": None,
+                "vega": None,
+                "premiumPrice": 2.5,
+            }
+        }
+        with (
+            patch.object(greeks_service, "cache", cached),
+            patch.object(greeks_service, "connect_ib"),
+            patch.object(greeks_service, "request_underlying_quotes", return_value={}),
+        ):
+            response = greeks_service.app.test_client().post("/greeks", json=[position])
+        self.assertEqual(response.status_code, 200)
+        result, = response.get_json()
+        self.assertEqual(result["positionDelta"], -25.0)
+        self.assertEqual(result["positionTheta"], 50.0)
+        self.assertEqual(result["positionPremium"], 250.0)
 
     def test_long_position_is_premium_paid(self):
         result = build_result(
