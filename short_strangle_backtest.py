@@ -83,7 +83,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--vol-window", type=int, help="Rolling realized volatility window in bars")
     parser.add_argument("--vol-baseline-window", type=int, help="Baseline volatility window in bars")
     parser.add_argument("--vol-spike-ratio", type=float)
-    parser.add_argument("--hedge-max-call-delta", type=float)
+    parser.add_argument("--hedge-max-call-delta", type=float,
+                        help="Accepted for compatibility; OHLC backtests do not open stock hedges")
     parser.add_argument("--strike-step", type=float, default=5.0, help="Synthetic option strike increment (default: 5)")
     parser.add_argument("--multiplier", type=int)
     parser.add_argument("--shares-per-contract", type=int)
@@ -96,7 +97,7 @@ def parse_args() -> argparse.Namespace:
     for destination in (
         "entry_dte", "entry_delta", "alert_delta", "threat_delta", "close_review_delta",
         "replacement_delta", "vol_window", "vol_baseline_window", "vol_spike_ratio",
-        "hedge_max_call_delta", "multiplier", "shares_per_contract",
+        "multiplier", "shares_per_contract",
     ):
         if getattr(args, destination) is None:
             key = "contract_multiplier" if destination == "multiplier" else destination
@@ -324,10 +325,6 @@ def run_backtest(bars: list[Bar], args: argparse.Namespace, *, warmup: Sequence[
     trades: list[Trade] = []
     messages: list[str] = []
     cash = 0.0
-    hedge_shares = 0
-    hedge_entry_price = None
-    hedge_entry_bar = None
-    hedge_peak_price = None
     legs: dict[str, Leg] = {}
     expiry = None
     history = list(warmup)
@@ -335,14 +332,13 @@ def run_backtest(bars: list[Bar], args: argparse.Namespace, *, warmup: Sequence[
     # Reserve the terminal bar for closing the remaining position.  This
     # prevents a final-day roll/reposition from creating an artificial open
     # trade with no subsequent holding period.
-    for bar_index, bar in enumerate(bars[:-1]):
+    for bar in bars[:-1]:
         history.append(bar)
         vol = realized_vol(history, args.vol_window)
         baseline = realized_vol(history, args.vol_baseline_window)
         if vol is None:
             continue
         baseline = baseline or vol
-        vol_spike = vol >= baseline * args.vol_spike_ratio
 
         if not legs:
             expiry = next_monthly_expiry(bar.day + timedelta(days=args.entry_dte))
@@ -366,9 +362,6 @@ def run_backtest(bars: list[Bar], args: argparse.Namespace, *, warmup: Sequence[
             continue
 
         values = total_short_delta(legs, bar.close, bar.day, vol, args)
-        abs_put = abs(values["P"][1])
-        abs_call = abs(values["C"][1])
-        max_delta = max(abs_put, abs_call)
         current_combo_delta = (
             values["P"][1] * legs["P"].quantity
             + values["C"][1] * legs["C"].quantity
@@ -394,69 +387,10 @@ def run_backtest(bars: list[Bar], args: argparse.Namespace, *, warmup: Sequence[
                 alert_delta=args.alert_delta,
                 threat_delta=args.threat_delta,
                 close_review_delta=args.close_review_delta,
-                hedge_max_call_delta=args.hedge_max_call_delta,
             )
             action = rule_result.action
             reason = "; ".join(rule_result.reasons)
             replacement_rights = rule_result.replacement_rights
-
-        # Manage an existing stock hedge before acting on the option signal.
-        # Daily closes approximate a retracement from the highest close since
-        # entry; continued upside while the call remains threatened moves back
-        # to option risk management instead of adding more stock.
-        hedge_exited = False
-        if hedge_shares:
-            hedge_age = bar_index - hedge_entry_bar if hedge_entry_bar is not None else 0
-            retraced = hedge_peak_price is not None and bar.close < hedge_peak_price
-            continued_divergence = (
-                not retraced
-                and hedge_entry_price is not None
-                and bar.close > hedge_entry_price
-                and abs_call >= args.alert_delta
-            )
-            max_age = hedge_age >= shared_rules.HEDGE_MAX_HOLD_DAYS
-            option_action = action in {"ROLL", "REPOSITION", "TEMPORARY_CLOSE_REVIEW"}
-            if retraced or continued_divergence or max_age or option_action:
-                hedge_exit_cash = bar.close * hedge_shares
-                cash += hedge_exit_cash
-                exit_reason = (
-                    "price retraced from post-entry high" if retraced else
-                    "upside divergence; reposition the short-call risk" if continued_divergence else
-                    f"{shared_rules.HEDGE_MAX_HOLD_DAYS}-trading-bar hedge limit" if max_age else
-                    f"closing hedge before option {action.lower()}"
-                )
-                trades.append(Trade(
-                    bar.day, "HEDGE_EXIT", "STOCK", None, None, None,
-                    bar.close, bar.close, hedge_exit_cash, exit_reason,
-                    current_combo_delta,
-                ))
-                messages.append(f"{bar.day} HEDGE_EXIT sell {hedge_shares} shares at {bar.close:.2f}: {exit_reason}")
-                hedge_shares = 0
-                hedge_entry_price = None
-                hedge_entry_bar = None
-                hedge_peak_price = None
-                hedge_exited = True
-                reposition_after_hedge = (
-                    continued_divergence
-                    or (max_age and not retraced and abs_call >= args.alert_delta)
-                )
-                if reposition_after_hedge and action not in {"ROLL", "REPOSITION", "TEMPORARY_CLOSE_REVIEW"}:
-                    action = "REPOSITION"
-                    replacement_rights = (
-                        ("P", "C") if abs_put < shared_rules.SINGLE_LEG_KEEP_DELTA_MIN else ("C",)
-                    )
-                    reason = (
-                        "hedge duration ended while the short call remained threatened; "
-                        "close the hedge and reposition the call"
-                        if max_age and not continued_divergence else
-                        "spot continued higher after hedge entry while the short call remained threatened; "
-                        "close the hedge and reposition the call"
-                    )
-            else:
-                if hedge_peak_price is None:
-                    hedge_peak_price = bar.close
-                else:
-                    hedge_peak_price = max(hedge_peak_price, bar.close)
 
         if action == "TEMPORARY_CLOSE_REVIEW":
             note = f"temporary close after review trigger: {reason}"
@@ -469,16 +403,6 @@ def run_backtest(bars: list[Bar], args: argparse.Namespace, *, warmup: Sequence[
                 f"{bar.day} CLOSE both legs at spot {bar.close:.2f}, "
                 f"combo delta {current_combo_delta:.3f}; realized PnL recorded: {reason}"
             )
-            continue
-        if action == "HEDGE" and hedge_shares == 0 and not hedge_exited:
-            hedge_shares = math.ceil(abs(values["C"][1]) * args.shares_per_contract)
-            hedge_entry_price = bar.close
-            hedge_entry_bar = bar_index
-            hedge_peak_price = bar.close
-            hedge_cash = -bar.close * hedge_shares
-            cash += hedge_cash
-            trades.append(Trade(bar.day, "HEDGE", "STOCK", None, None, None, bar.close, bar.close, hedge_cash, reason, current_combo_delta))
-            messages.append(f"{bar.day} HEDGE buy {hedge_shares} shares at {bar.close:.2f}, combo delta {current_combo_delta:.3f}: {reason}")
             continue
         if action not in {"ROLL", "REPOSITION"}:
             continue
@@ -551,11 +475,6 @@ def run_backtest(bars: list[Bar], args: argparse.Namespace, *, warmup: Sequence[
         final = bars[-1]
         vol = realized_vol([*history, final], args.vol_window) or 0.30
         cash += close_all(trades, legs, final.day, final.close, vol, args, "end of backtest")
-    if hedge_shares and hedge_entry_price is not None:
-        final = bars[-1]
-        hedge_exit_cash = final.close * hedge_shares
-        cash += hedge_exit_cash
-        trades.append(Trade(final.day, "HEDGE_EXIT", "STOCK", None, None, None, final.close, final.close, hedge_exit_cash, "sell hedge shares at end", None))
     return trades, cash, messages
 
 
@@ -631,8 +550,7 @@ def print_report(trades: list[Trade], pnl: float, messages: list[str], bars: lis
     if risk_roll_delta is not None:
         print(f"Risk roll: either leg at |delta| >= {risk_roll_delta:.2f} triggers a roll of both legs to a later monthly expiry, subject to temporary-close precedence.")
     print(f"Roll: replace both legs into the same new expiry. Reposition: keep the untested leg when |delta| >= {shared_rules.SINGLE_LEG_KEEP_DELTA_MIN:.2f}; if below, adjust it toward {shared_rules.LOW_DELTA_REPLACEMENT_TARGET:.2f}")
-    print(f"Hedge entry requires underlying spot above {shared_rules.HEDGE_MIN_SPOT:g} in its quote currency.")
-    print(f"Hedge: no pyramiding; close on a daily-close retracement, when an option action is triggered, or after {shared_rules.HEDGE_MAX_HOLD_DAYS} trading bars. Continued upside, or a still-threatened call at the time limit, closes the hedge and repositions the call.")
+    print("Stock hedges are unavailable in this OHLC backtest because it lacks opening option spreads and account excess liquidity.")
     print(f"Temporary close: delta >= {args.close_review_delta:.2f} and either a strike breach or rolling realized volatility >= baseline x {args.vol_spike_ratio:.2f}; close both legs at that bar's close, realize PnL, then allow entry on the next eligible bar.")
     print("\nTRADES")
     columns = ("Date", "Action", "Qty", "Leg", "Expiry", "Strike", "Delta", "TDelta", "Price", "Spot", "CashFlow", "PnL")

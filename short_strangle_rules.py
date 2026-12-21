@@ -215,7 +215,6 @@ def classify_position(
     threat_delta: float | None = None,
     close_review_delta: float | None = None,
     vol_spike_ratio: float | None = None,
-    hedge_max_call_delta: float | None = None,
     single_leg_keep_delta_min: float | None = None,
 ) -> RuleDecision:
     """Apply the shared precedence rules to a short strangle snapshot."""
@@ -225,7 +224,6 @@ def classify_position(
     threat_delta = THREAT_DELTA if threat_delta is None else threat_delta
     close_review_delta = CLOSE_REVIEW_DELTA if close_review_delta is None else close_review_delta
     vol_spike_ratio = VOL_SPIKE_RATIO if vol_spike_ratio is None else vol_spike_ratio
-    hedge_max_call_delta = HEDGE_MAX_CALL_DELTA if hedge_max_call_delta is None else hedge_max_call_delta
     single_leg_keep_delta_min = (
         SINGLE_LEG_KEEP_DELTA_MIN
         if single_leg_keep_delta_min is None else single_leg_keep_delta_min
@@ -297,22 +295,6 @@ def classify_position(
             f"short-leg absolute delta reached the {risk_delta:.2f} risk threshold at {dte} DTE",
             scope_reason,
         ), rights)
-
-    if (
-        spot is not None
-        and math.isfinite(spot)
-        and spot > HEDGE_MIN_SPOT
-        and abs_call > alert_delta
-        and abs_call <= hedge_max_call_delta
-        and HEDGE_MIN_UNTESTED_DELTA <= abs_put <= HEDGE_MAX_UNTESTED_DELTA
-        and not vol_spike
-    ):
-        return RuleDecision("HEDGE", (
-            f"underlying spot is above {HEDGE_MIN_SPOT:g}",
-            f"short call delta is above {alert_delta:.2f} but not materially elevated",
-            f"untested short put is between {HEDGE_MIN_UNTESTED_DELTA:.2f} and {HEDGE_MAX_UNTESTED_DELTA:.2f} delta inclusive and IV is not spiked",
-            "buy stock to offset the short call delta instead of repositioning",
-        ))
 
     if abs_put < alert_delta and abs_call < alert_delta and min(abs_put, abs_call) < LOW_DELTA_TRIGGER:
         rights = tuple(right for right, delta in (("P", abs_put), ("C", abs_call)) if delta < LOW_DELTA_REPLACE_BELOW)

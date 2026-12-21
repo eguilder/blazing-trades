@@ -106,6 +106,8 @@ class ChainQuote:
     mid_price: float | None = None
     quote_price: float | None = None
     delta_estimated: bool = False
+    bid: float | None = None
+    ask: float | None = None
 
     @property
     def abs_delta(self) -> float | None:
@@ -150,6 +152,95 @@ def combo_position_delta(
             return None
         total += signed_delta * abs(leg.quantity)
     return total
+
+
+def account_liquidity_in_currency(ib, account, currency):
+    """Return account excess liquidity in the combo's quote currency."""
+    if not account or not currency:
+        return None
+    try:
+        balances = {
+            row.currency: float(row.value)
+            for row in ib.accountSummary(account)
+            if row.account == account and row.tag == "ExcessLiquidity"
+            and valid_number(row.value) and abs(float(row.value)) < 1e100
+        }
+        if currency in balances:
+            return balances[currency]
+        if len(balances) != 1:
+            return None
+        source, amount = next(iter(balances.items()))
+        rates = {
+            row.currency: float(row.value)
+            for row in ib.accountValues(account)
+            if row.account == account and row.tag == "ExchangeRate"
+            and valid_number(row.value) and float(row.value) > 0
+        }
+        rates["BASE"] = 1.0
+        if source in rates and currency in rates:
+            return amount * rates[source] / rates[currency]
+    except Exception:
+        return None
+    return None
+
+
+def stock_hedge_for_adjustment(legs, replacements, spot, historical_vol, args, excess_liquidity, *, wings=()):
+    """Size a long stock hedge from the complete combo after pricing the adjustment."""
+    if (
+        not valid_number(spot) or spot <= shared_rules.HEDGE_MIN_SPOT
+        or not valid_number(excess_liquidity) or excess_liquidity < 0
+        or not replacements
+    ):
+        return None
+    put, call = legs["P"], legs["C"]
+    if (
+        not valid_number(call.delta) or not valid_number(put.delta)
+        or not shared_rules.ALERT_DELTA < abs(call.delta) <= args.hedge_max_call_delta
+        or not shared_rules.HEDGE_MIN_UNTESTED_DELTA <= abs(put.delta) <= shared_rules.HEDGE_MAX_UNTESTED_DELTA
+        or is_volatility_spike(legs.values(), historical_vol, args.vol_spike_ratio)
+    ):
+        return None
+
+    spreads = []
+    for right, quote in replacements.items():
+        original = legs[right]
+        if (
+            quote is None or not valid_number(quote.bid) or not valid_number(quote.ask)
+            or not 0 <= quote.bid <= quote.ask or quote.ask == 0
+            or (quote.contract.strike == original.strike
+                and normalize_expiry(quote.contract.lastTradeDateOrContractMonth) == normalize_expiry(original.expiry))
+        ):
+            return None
+        spreads.append((quote.ask - quote.bid) / ((quote.bid + quote.ask) / 2))
+    widest_spread = max(spreads)
+    if widest_spread < 0.25 and not math.isclose(widest_spread, 0.25, rel_tol=1e-12):
+        return None
+
+    share_delta = buyback_value = 0.0
+    for leg in (*legs.values(), *wings):
+        multiplier = getattr(leg.contract, "multiplier", None)
+        if (
+            not valid_number(leg.delta) or abs(leg.delta) > 1 or not valid_number(leg.quantity)
+            or not valid_number(leg.mid_price) or leg.mid_price < 0
+            or not valid_number(multiplier) or float(multiplier) <= 0
+        ):
+            return None
+        share_delta += leg.delta * leg.quantity * float(multiplier)
+        buyback_value -= leg.mid_price * leg.quantity * float(multiplier)
+    shares = math.floor(-share_delta)
+    risk_floor = 0.10 * excess_liquidity
+    matched_contracts = min(abs(put.quantity), abs(call.quantity))
+    neutral_shares = 0.10 * matched_contracts * float(call.contract.multiplier)
+    if (
+        shares < 1 or -share_delta <= neutral_shares or math.isclose(-share_delta, neutral_shares, rel_tol=1e-12)
+        or buyback_value <= risk_floor or math.isclose(buyback_value, risk_floor, rel_tol=1e-12)
+    ):
+        return None
+    return shares, [
+        f"widest proposed opening spread is {widest_spread:.1%} of its midpoint (at least 25%)",
+        f"combo buyback value at mids ({buyback_value:,.2f}) exceeds 10% of excess liquidity ({excess_liquidity:,.2f})",
+        f"buy {shares} shares to move net combo delta from {share_delta:+.2f} to {share_delta + shares:+.2f} share equivalents",
+    ]
 
 
 def normalize_expiry(value: object) -> str:
@@ -326,12 +417,17 @@ def estimated_theta(contract: object, spot: float | None, volatility: float | No
         return annual_theta / 365.0
     except (AttributeError, TypeError, ValueError, ZeroDivisionError):
         return None
-def bid_ask_mid(ticker: object) -> float | None:
+def bid_ask_prices(ticker: object) -> tuple[float | None, float | None]:
     bid = getattr(ticker, "bid", None)
     ask = getattr(ticker, "ask", None)
     if valid_number(bid) and valid_number(ask) and float(bid) >= 0 and float(ask) >= float(bid):
-        return (float(bid) + float(ask)) / 2.0
-    return None
+        return float(bid), float(ask)
+    return None, None
+
+
+def bid_ask_mid(ticker: object) -> float | None:
+    bid, ask = bid_ask_prices(ticker)
+    return (bid + ask) / 2.0 if bid is not None and ask is not None else None
 
 
 def implied_move_limits(spot: float | None, put_price: float | None,
@@ -440,6 +536,7 @@ def quote_chain_batch(ib: IB, contracts: list[object], wait: float, exchange: st
                 if greeks is not None and valid_number(getattr(greeks, "impliedVolatility", None))
                 else historical_vol
             )
+            bid, ask = bid_ask_prices(ticker)
             quotes.append(ChainQuote(
                 contract=contract,
                 delta=delta,
@@ -450,6 +547,8 @@ def quote_chain_batch(ib: IB, contracts: list[object], wait: float, exchange: st
                 mid_price=bid_ask_mid(ticker),
                 quote_price=next((float(v) for v in ticker_values(ticker) if valid_number(v) and float(v) >= 0), None),
                 delta_estimated=greeks is None and delta is not None,
+                bid=bid,
+                ask=ask,
             ))
         return quotes
     finally:
@@ -515,8 +614,7 @@ def is_volatility_spike(legs: Iterable[Leg], historical_vol: float | None, ratio
 
 
 def decision(legs: dict[str, Leg], spot: float | None, historical_vol: float | None,
-             vol_ratio: float, threat_delta: float, close_delta: float,
-             hedge_max_call_delta: float | None = None):
+             vol_ratio: float, threat_delta: float, close_delta: float):
     put = legs.get("P")
     call = legs.get("C")
     result = classify_position(
@@ -532,7 +630,6 @@ def decision(legs: dict[str, Leg], spot: float | None, historical_vol: float | N
         threat_delta=threat_delta,
         close_review_delta=close_delta,
         vol_spike_ratio=vol_ratio,
-        hedge_max_call_delta=hedge_max_call_delta,
     )
     return result
 
@@ -571,7 +668,7 @@ def print_rules(args: argparse.Namespace) -> None:
         ),
         f"REPOSITION: keep the untested leg unchanged when |delta| >= {SINGLE_LEG_KEEP_DELTA_MIN:.2f}; if below, reposition it too toward {LOW_DELTA_REPLACEMENT_TARGET:.2f}",
         f"Low-delta tightening: if both legs are < {ALERT_DELTA:.2f} and one is < {LOW_DELTA_TRIGGER:.2f}, reposition legs < {LOW_DELTA_REPLACE_BELOW:.2f} toward {LOW_DELTA_REPLACEMENT_TARGET:.2f} delta",
-        f"HEDGE: spot > {shared_rules.HEDGE_MIN_SPOT:g} in its quote currency, call delta > {ALERT_DELTA:.2f} and <= {args.hedge_max_call_delta:.2f}, untested put delta >= {HEDGE_MIN_UNTESTED_DELTA:.2f} and <= {HEDGE_MAX_UNTESTED_DELTA:.2f}, and no IV spike; buy stock to offset the call",
+        f"HEDGE: spot > {shared_rules.HEDGE_MIN_SPOT:g}, net delta below -0.10 per combo, qualifying call and put deltas, and no IV spike. An opening spread must be at least 25% of its midpoint and combo buyback must exceed 10% of excess liquidity. Buy only toward net delta neutrality.",
         "Existing same-ticker stock positions are included in current delta; if shares are present, the action includes closing them and does not add to the hedge",
         f"Temporary-close review: delta >= {args.close_delta:.2f} and either a strike breach or IV/HV >= {args.vol_spike_ratio:.2f}x",
         "Outside-hours fallback: use IBKR spot and historical volatility for estimated deltas when option Greeks are unavailable",
@@ -591,7 +688,7 @@ def print_block(title: str, lines: Iterable[str]) -> None:
 
 def print_group(
     ib: IB, symbol: str, expiry: str, legs: dict[str, Leg], args: argparse.Namespace,
-    stock_positions: Iterable[object] = (),
+    stock_positions: Iterable[object] = (), *, account=None, has_long_options=False,
 ) -> None:
     spot, historical_vol = request_underlying(ib, symbol, args)
     ibkr_greeks_available = True
@@ -615,7 +712,7 @@ def print_group(
         leg.mid_price = mid_price
     rule_decision = decision(
         legs, spot, historical_vol, args.vol_spike_ratio, args.threat_delta,
-        args.close_delta, args.hedge_max_call_delta
+        args.close_delta
     )
     action = rule_decision.action
     reasons = list(rule_decision.reasons)
@@ -635,19 +732,9 @@ def print_group(
     stock_delta = stock_shares / option_multiplier
     hedge_close_required = abs(stock_shares) > 1e-9
     if hedge_close_required:
-        if action == "HEDGE":
-            put = legs.get("P")
-            untested_put_delta = abs(put.delta) if put and put.delta is not None else 0.0
-            rights_to_replace = ["P", "C"] if untested_put_delta < SINGLE_LEG_KEEP_DELTA_MIN else ["C"]
-            action = "REPOSITION"
-            reasons = [reason for reason in reasons if not reason.startswith("buy stock to offset")]
-            reasons.append(
-                "an existing stock position already hedges this underlying; close it and reposition the short call instead of adding shares"
-            )
-        else:
-            reasons.append(
-                f"existing stock position ({stock_shares:+g} shares) must be closed with the advised option action; do not add to the hedge"
-            )
+        reasons.append(
+            f"existing stock position ({stock_shares:+g} shares) must be closed with the advised option action; do not add to the hedge"
+        )
     action_label = f"CLOSE_HEDGE + {action}" if hedge_close_required else action
     action_lines = [
         f"Decision: {action_label} | {symbol} {expiry} | {min(leg.dte for leg in legs.values())} DTE (nearest expiry)",
@@ -680,9 +767,6 @@ def print_group(
         f"{current_delta_label}: {net_current_delta:+.3f}"
         if net_current_delta is not None else f"{current_delta_label}: unavailable"
     )
-    for reason in reasons:
-        action_lines.append(f"Reason: {reason}")
-
     if spot is None:
         spot = next((leg.underlying_price for leg in legs.values() if leg.underlying_price is not None), None)
     replacement_by_right = {right: None for right in rights_to_replace}
@@ -722,6 +806,19 @@ def print_group(
             else args.target_delta
         )
         replacement_by_right[right] = nearest_delta(quotes, right, target_delta)
+    hedge_shares = 0
+    if action in {"ROLL", "REPOSITION"} and not hedge_close_required and not has_long_options and account:
+        liquidity = account_liquidity_in_currency(ib, account, args.currency)
+        hedge = stock_hedge_for_adjustment(legs, replacement_by_right, spot, historical_vol, args, liquidity)
+        if hedge is not None:
+            hedge_shares, hedge_reasons = hedge
+            reasons.append(f"defer the proposed {action.lower()} while its opening spreads are wide")
+            reasons.extend(hedge_reasons)
+            action = "HEDGE"
+            action_lines[0] = (
+                f"Decision: HEDGE | {symbol} {expiry} | {min(leg.dte for leg in legs.values())} DTE (nearest expiry)"
+            )
+    action_lines.extend(f"Reason: {reason}" for reason in reasons)
     current_prices = {
         right: (legs[right].mid_price if legs[right].mid_price is not None else legs[right].premium)
         for right in ("P", "C")
@@ -768,10 +865,7 @@ def print_group(
                               f"across {len(quotes)} listed contracts; lowest |delta| {min(deltas):.3f}")
                 action_lines.append(f"Suggested {right}: unavailable ({detail})")
     elif action == "HEDGE":
-        call = legs["C"]
-        multiplier = int(getattr(call.contract, "multiplier", 100) or 100)
-        shares = math.ceil(abs(call.delta) * abs(call.quantity) * multiplier)
-        action_lines.append(f"Suggested hedge: buy approximately {shares} shares to offset the short call delta")
+        action_lines.append(f"Suggested hedge: buy {hedge_shares} shares to reduce net combo delta toward zero")
 
     if action in {"ROLL", "REPOSITION"}:
         action_lines.append(f"Legs to change: {', '.join(rights_to_replace) if rights_to_replace else 'none'}")
@@ -850,12 +944,7 @@ def print_group(
         else:
             cost_lines.append("Net estimate unavailable: IBKR did not provide bid/ask mids for every leg.")
     elif action == "HEDGE":
-        call = legs["C"]
-        shares = math.ceil(abs(call.delta) * abs(call.quantity) * int(getattr(call.contract, "multiplier", 100) or 100))
-        if spot is not None:
-            cost_lines = [f"Stock hedge notional: approximately {shares} shares x {spot:.2f} = {shares * spot:,.2f} (contract currency)"]
-        else:
-            cost_lines = [f"Stock hedge size: approximately {shares} shares; notional unavailable without spot"]
+        cost_lines = [f"Stock hedge notional: {hedge_shares} shares x {spot:.2f} = {hedge_shares * spot:,.2f} (contract currency)"]
     else:
         cost_lines = ["No roll or reposition cost applies to this decision."]
     if hedge_close_required:
@@ -891,19 +980,27 @@ def main() -> int:
     ib = connect(args)
     try:
         portfolio_positions = ib.positions()
-        groups = group_legs(fetch_option_positions(ib, args.symbol, portfolio_positions))
-        if not groups:
+        option_positions = fetch_option_positions(ib, args.symbol, portfolio_positions)
+        if not option_positions:
             print("No short call/put positions were found in the connected IBKR portfolio.")
             return 0
-        stock_by_symbol = {
-            symbol: fetch_stock_positions(portfolio_positions, symbol)
-            for symbol, _ in groups
-        }
-        for (symbol, expiry), legs in sorted(groups.items()):
-            if "P" in legs and "C" in legs:
-                print_group(ib, symbol, expiry, legs, args, stock_by_symbol.get(symbol, ()))
-            else:
-                print(f"\n{symbol} {expiry}: skipped (both a short put and short call are required)")
+        by_account_currency = {}
+        for position in option_positions:
+            key = (position.account, position.contract.currency)
+            by_account_currency.setdefault(key, []).append(position)
+        for (account, currency), positions in sorted(by_account_currency.items()):
+            scope = [position for position in portfolio_positions
+                     if position.account == account and position.contract.currency == currency]
+            group_args = copy.copy(args)
+            group_args.currency = currency
+            for (symbol, expiry), legs in sorted(group_legs(positions).items()):
+                if "P" in legs and "C" in legs:
+                    long_options = any(position.position > 0 and position.contract.symbol.upper() == symbol
+                                       for position in positions)
+                    print_group(ib, symbol, expiry, legs, group_args, fetch_stock_positions(scope, symbol),
+                                account=account, has_long_options=long_options)
+                else:
+                    print(f"\n{symbol} {expiry}: skipped (both a short put and short call are required)")
         return 0
     finally:
         ib.disconnect()

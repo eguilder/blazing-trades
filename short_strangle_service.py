@@ -235,8 +235,9 @@ def quote_replacement_batch(ib, batch, args, spot, historical_vol):
         quotes = []
         for contract, ticker in subscriptions:
             greeks = option_computation(ticker)
+            bid, ask = check.bid_ask_prices(ticker)
             quote = DashboardChainQuote(contract, None, None, None, check.bid_ask_mid(ticker),
-                                        option_premium(ticker, greeks), computation=greeks)
+                                        option_premium(ticker, greeks), bid=bid, ask=ask, computation=greeks)
             apply_option_greeks(quote, greeks, spot, historical_vol, args.risk_free_rate)
             quotes.append(quote)
         return quotes
@@ -302,7 +303,7 @@ def request_position_quote(ib, leg, args, cache, progress):
 
 def review_group(
     ib: check.IB, symbol: str, legs: dict[str, DashboardLeg], args: argparse.Namespace,
-    stock_positions: Iterable[object] = (), *, progress=None, cache=None,
+    stock_positions: Iterable[object] = (), *, account=None, wings=(), progress=None, cache=None,
 ) -> GroupReview:
     if progress is None:
         progress = LOGGER.debug
@@ -324,6 +325,17 @@ def review_group(
         leg.mid_price = mid_price
         leg.gamma = greek_value(greeks, "gamma")
         leg.vega = greek_value(greeks, "vega")
+
+    for wing in wings:
+        greeks = None
+        try:
+            greeks, wing.premium, wing.mid_price = request_position_quote(ib, wing, args, cache, progress)
+        except Exception:
+            if not ib.isConnected():
+                raise
+            LOGGER.exception("Wing quote unavailable for %s %s %s %g",
+                             wing.symbol, wing.expiry, wing.right, wing.strike)
+        apply_option_greeks(wing, greeks, spot or greek_value(greeks, "undPrice"), historical_vol, args.risk_free_rate)
 
     def replacement_quotes(right, expiry, current_spot):
         chain_key = ("contracts", symbol, args.currency, expiry)
@@ -367,18 +379,22 @@ def review_group(
         )
         apply_option_greeks(quote, quote.computation, current_spot, historical_vol, args.risk_free_rate)
 
+    liquidity_key = ("hedge liquidity", account, args.currency)
+    if liquidity_key not in cache:
+        cache[liquidity_key] = check.account_liquidity_in_currency(ib, account, args.currency)
     return propose_trade(legs, spot, historical_vol, args, stock_positions, later_expiry,
-                         replacement_quotes, refine_replacement)
+                         replacement_quotes, refine_replacement, wings=wings,
+                         excess_liquidity=cache[liquidity_key])
 
 
 def propose_trade(legs, spot, historical_vol, args, stock_positions, later_expiry, replacement_quotes,
-                  refine_replacement=None):
+                  refine_replacement=None, *, wings=(), excess_liquidity=None):
     if not check.valid_number(spot) or spot <= 0:
         spot = next((leg.underlying_price for leg in legs.values()
                      if check.valid_number(leg.underlying_price) and leg.underlying_price > 0), None)
     rule_decision = check.decision(
         legs, spot, historical_vol, args.vol_spike_ratio, args.threat_delta,
-        args.close_delta, args.hedge_max_call_delta
+        args.close_delta
     )
     action = rule_decision.action
     reasons = list(rule_decision.reasons)
@@ -391,19 +407,9 @@ def propose_trade(legs, spot, historical_vol, args, stock_positions, later_expir
     if abs(stock_shares) <= 1e-9:
         stock_shares = 0.0
     if stock_shares:
-        if action == "HEDGE":
-            put = legs.get("P")
-            untested_put_delta = abs(put.delta) if put and put.delta is not None else 0.0
-            rights_to_replace = ["P", "C"] if untested_put_delta < check.SINGLE_LEG_KEEP_DELTA_MIN else ["C"]
-            action = "REPOSITION"
-            reasons = [reason for reason in reasons if not reason.startswith("buy stock to offset")]
-            reasons.append(
-                "an existing stock position already hedges this underlying; close it and reposition the short call instead of adding shares"
-            )
-        else:
-            reasons.append(
-                f"existing stock position ({stock_shares:+g} shares) must be closed with the advised option action; do not add to the hedge"
-            )
+        reasons.append(
+            f"existing stock position ({stock_shares:+g} shares) must be closed with the advised option action; do not add to the hedge"
+        )
     replacements = {}
     replacement_issues = {}
     shared_roll_expiry = None
@@ -448,13 +454,19 @@ def propose_trade(legs, spot, historical_vol, args, stock_positions, later_expir
                       f"across {len(quotes)} listed contracts; lowest |delta| {min(deltas):.3f}")
         replacement_issues[right] = detail
     hedge_shares = 0
-    if action == "HEDGE":
-        call = legs["C"]
-        multiplier = int(getattr(call.contract, "multiplier", 100) or 100)
-        hedge_shares = math.ceil(abs(call.delta) * abs(call.quantity) * multiplier)
+    if action in {"ROLL", "REPOSITION"} and not stock_shares:
+        hedge = check.stock_hedge_for_adjustment(
+            legs, replacements, spot, historical_vol, args, excess_liquidity, wings=wings
+        )
+        if hedge is not None:
+            hedge_shares, hedge_reasons = hedge
+            reasons.append(f"defer the proposed {action.lower()} while its opening spreads are wide")
+            reasons.extend(hedge_reasons)
+            action = "HEDGE"
+            replacements = {}
     return GroupReview(
         spot, historical_vol, action, reasons, stock_shares, hedge_shares,
-        replacements, replacement_issues,
+        replacements, replacement_issues, wings=list(wings),
     )
 
 
@@ -612,12 +624,12 @@ def position_details(legs, spot, rate, shares, changes, wings=()):
         leg.mid_price if leg.mid_price is not None else leg.premium
         for leg in legs.values()
     ]
+    combo_legs = [*legs.values(), *wings]
     share_deltas = [
         check.signed_short_delta(leg) * abs(leg.quantity) * multiplier(leg.contract)
-        for leg in legs.values() if leg.delta is not None
+        for leg in combo_legs if leg.delta is not None
     ]
-    combo_delta = check.combo_position_delta(legs)
-    combo_legs = [*legs.values(), *wings]
+    net_delta = sum(share_deltas) + shares if len(share_deltas) == len(combo_legs) else None
     theta = [leg.theta * leg.quantity if leg.theta is not None else None for leg in combo_legs]
     time_premiums = []
     for leg in combo_legs:
@@ -629,8 +641,8 @@ def position_details(legs, spot, rate, shares, changes, wings=()):
     return {
         "legs": [leg_details(legs[right], spot, rate, changes.get(right)) for right in ("P", "C")],
         "shares": shares,
-        "netDelta": sum(share_deltas) + shares if len(share_deltas) == len(legs) else None,
-        "comboDelta": combo_delta + shares / multiplier(legs["P"].contract) if combo_delta is not None else None,
+        "netDelta": net_delta,
+        "comboDelta": net_delta / multiplier(legs["P"].contract) if net_delta is not None else None,
         "thetaSum": sum(theta) if all(value is not None for value in theta) else None,
         "comboPremium": combo_premium,
         "premiumWings": [{"right": leg.right, "strike": leg.strike, "quantity": leg.quantity}
@@ -821,19 +833,7 @@ def collect_live(ib, args, progress, publish_positions, *, refresh_positions=Fal
                 group_args.currency = currency or args.currency
                 stock_positions = stock[(account, symbol, currency)]
                 review = review_group(ib, symbol, legs, group_args, stock_positions,
-                                      progress=progress, cache=cache)
-                review.wings = wings_by_pair[index]
-                for wing in review.wings:
-                    greeks = None
-                    try:
-                        greeks, wing.premium, wing.mid_price = request_position_quote(ib, wing, group_args, cache, progress)
-                    except Exception:
-                        if not ib.isConnected():
-                            raise
-                        LOGGER.exception("Wing quote unavailable for %s %s %s %g",
-                                         wing.symbol, wing.expiry, wing.right, wing.strike)
-                    spot = review.spot or greek_value(greeks, "undPrice")
-                    apply_option_greeks(wing, greeks, spot, review.historical_vol, group_args.risk_free_rate)
+                                      account=account, wings=wings_by_pair[index], progress=progress, cache=cache)
                 if review.replacements or review.stock_shares or review.hedge_shares:
                     progress(f"Previewing initial margin for {symbol} · {expiry}")
                     preview_initial_margin(ib, account, symbol, group_args.currency, legs, review, stock_positions,

@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import short_strangle_rules as rules
 from short_strangle_spot_check import (
+    ChainQuote,
     Leg,
     decision,
     estimated_delta,
@@ -15,6 +16,8 @@ from short_strangle_spot_check import (
     group_legs,
     is_strike_breach,
     is_volatility_spike,
+    account_liquidity_in_currency,
+    stock_hedge_for_adjustment,
 )
 
 
@@ -25,6 +28,21 @@ def leg(right, strike, expiry="20991231", delta=None, iv=None):
 
 
 class ShortStrangleDecisionTests(unittest.TestCase):
+    def test_hedge_liquidity_uses_account_and_quote_currency(self):
+        ib = SimpleNamespace(
+            accountSummary=lambda _: [
+                SimpleNamespace(account="A", tag="ExcessLiquidity", currency="EUR", value="9000"),
+                SimpleNamespace(account="B", tag="ExcessLiquidity", currency="USD", value="50000"),
+            ],
+            accountValues=lambda _: [
+                SimpleNamespace(account="A", tag="ExchangeRate", currency="EUR", value="1"),
+                SimpleNamespace(account="A", tag="ExchangeRate", currency="USD", value="0.9"),
+            ],
+        )
+        self.assertEqual(account_liquidity_in_currency(ib, "A", "EUR"), 9000)
+        self.assertEqual(account_liquidity_in_currency(ib, "A", "USD"), 10000)
+        self.assertIsNone(account_liquidity_in_currency(ib, "A", "GBP"))
+
     def test_hold_when_deltas_are_safe(self):
         legs = {"P": leg("P", 90, delta=-0.20), "C": leg("C", 110, delta=0.20)}
         action, _ = decision(legs, 100, 0.30, 1.25, 0.35, 0.45)
@@ -60,8 +78,16 @@ class ShortStrangleDecisionTests(unittest.TestCase):
         expiry = (date.today() + timedelta(days=22)).strftime("%Y%m%d")
         legs = {
             "P": leg("P", 90, delta=-0.22, expiry=expiry),
-            "C": leg("C", 610, delta=0.30, iv=0.30, expiry=expiry),
+            "C": leg("C", 610, delta=0.35, iv=0.30, expiry=expiry),
         }
+        for option in legs.values():
+            option.contract.multiplier = "100"
+            option.mid_price = 5.0
+        opens = {"C": ChainQuote(
+            SimpleNamespace(right="C", strike=620, lastTradeDateOrContractMonth=expiry),
+            0.25, None, None, bid=7, ask=9,
+        )}
+        args = SimpleNamespace(hedge_max_call_delta=0.35, vol_spike_ratio=1.25)
         self.addCleanup(rules.configure_ruleset, rules.RULESET_PATH)
         saved = rules.load_ruleset(rules.DEFAULT_RULESET_PATH)
         saved["parameters"].pop("hedge_min_spot")
@@ -69,20 +95,48 @@ class ShortStrangleDecisionTests(unittest.TestCase):
             path = Path(directory) / "rules.json"
             path.write_text(json.dumps(saved), encoding="utf-8")
             self.assertEqual(rules.configure_ruleset(path)["parameters"]["hedge_min_spot"], 500)
-            for spot, expected in ((None, "REPOSITION"), (500, "REPOSITION"), (500.01, "HEDGE")):
-                with self.subTest(spot=spot):
-                    self.assertEqual(decision(legs, spot, 0.30, 1.25, 0.35, 0.45, 0.35).action, expected)
+            self.assertIsNone(stock_hedge_for_adjustment(legs, opens, None, 0.3, args, 9000))
+            self.assertIsNone(stock_hedge_for_adjustment(legs, opens, 500, 0.3, args, 9000))
+            self.assertEqual(stock_hedge_for_adjustment(legs, opens, 500.01, 0.3, args, 9000)[0], 13)
 
             saved["parameters"]["hedge_min_spot"] = 99.5
             path.write_text(json.dumps(saved), encoding="utf-8")
             rules.configure_ruleset(path)
-            self.assertEqual(decision(legs, 100, 0.30, 1.25, 0.35, 0.45, 0.35).action, "HEDGE")
+            self.assertEqual(stock_hedge_for_adjustment(legs, opens, 100, 0.3, args, 9000)[0], 13)
 
             for invalid in (-1, True, None, "500"):
                 saved["parameters"]["hedge_min_spot"] = invalid
                 path.write_text(json.dumps(saved), encoding="utf-8")
                 with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "hedge_min_spot"):
                     rules.load_ruleset(path)
+
+    def test_hedge_requires_wide_opening_spreads_and_high_buyback_value(self):
+        rules.configure_ruleset(rules.DEFAULT_RULESET_PATH)
+        legs = {"P": leg("P", 450, delta=-0.22), "C": leg("C", 600, delta=0.35)}
+        wing = leg("C", 625, delta=0.025)
+        wing.quantity = 1
+        for option, mid in ((legs["P"], 4), (legs["C"], 6), (wing, 1)):
+            option.contract.multiplier = "100"
+            option.mid_price = mid
+        quote = ChainQuote(
+            SimpleNamespace(right="C", strike=615, lastTradeDateOrContractMonth="20991231"),
+            0.25, None, None, bid=7, ask=9,
+        )
+        args = SimpleNamespace(hedge_max_call_delta=0.35, vol_spike_ratio=1.25)
+        hedge = stock_hedge_for_adjustment(legs, {"C": quote}, 550, 0.3, args, 8000, wings=(wing,))
+        self.assertEqual(hedge[0], 10)
+        self.assertIn("-0.50", hedge[1][-1])
+        self.assertIsNone(stock_hedge_for_adjustment(legs, {"C": quote}, 550, 0.3, args, 9000, wings=(wing,)))
+        self.assertIsNone(stock_hedge_for_adjustment(legs, {"C": quote}, 550, 0.3, args, None, wings=(wing,)))
+        wing.delta = 0.03
+        self.assertIsNone(stock_hedge_for_adjustment(legs, {"C": quote}, 550, 0.3, args, 8000, wings=(wing,)))
+        wing.delta = 0.2
+        self.assertIsNone(stock_hedge_for_adjustment(legs, {"C": quote}, 550, 0.3, args, 8000, wings=(wing,)))
+        wing.delta = 0.025
+        quote.bid = 7.01
+        self.assertIsNone(stock_hedge_for_adjustment(legs, {"C": quote}, 550, 0.3, args, 8000, wings=(wing,)))
+        quote.bid = None
+        self.assertIsNone(stock_hedge_for_adjustment(legs, {"C": quote}, 550, 0.3, args, 8000, wings=(wing,)))
 
     def test_close_review_precedes_roll(self):
         expiry = (date.today() + timedelta(days=30)).strftime("%Y%m%d")

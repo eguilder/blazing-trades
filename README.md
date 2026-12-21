@@ -335,9 +335,8 @@ delta target, normally 0.20 with the default ruleset. If no strike qualifies,
 the report distinguishes missing contracts, unavailable deltas, and deltas
 above the target.
 Matching same-ticker stock positions are included in the current delta total.
-If stock shares are present, the recommendation includes closing that position;
-when a new hedge would otherwise be suggested, it recommends repositioning the
-short call instead of adding shares.
+If stock shares are present, the recommendation includes closing that position
+and any applicable option adjustment.
 Suggested roll expirations are monthly only. If an existing strangle contains
 a weekly or daily leg, the spot check recommends moving both legs to the next
 monthly expiration unless temporary-close review has priority.
@@ -385,9 +384,14 @@ Default decision thresholds:
 - If both short-leg deltas are below 0.25 and one is below 0.10, recommend
   `REPOSITION` for legs below 0.20. The replacement target depends on the leg's
   current delta and the configured single-leg keep threshold.
-- A stock `HEDGE` requires spot above `hedge_min_spot` (500 by default), a
-  short-call delta above 0.25 and no greater than 0.35, an untested short-put
-  absolute delta between 0.20 and 0.35 inclusive, and no IV spike.
+- A stock `HEDGE` can replace a proposed roll or reposition only when an
+  opening leg's full bid/ask spread is at least 25% of its midpoint and the
+  current combo's buyback value at mids exceeds 10% of account excess
+  liquidity in the same currency. Spot must also exceed `hedge_min_spot`
+  (500 by default), net combo delta must be below -0.10 per combo, and the
+  existing leg-delta and volatility filters apply.
+  The hedge buys whole shares toward zero net combo delta and stops short
+  of turning the combo net long.
 - Absolute short-leg delta at least 0.45 and either a volatility spike or
   strike breach: `TEMPORARY_CLOSE_REVIEW`.
 - Otherwise: `HOLD`.
@@ -620,10 +624,10 @@ py -3 .\short_strangle_backtest.py .\data\mpwr_1d.csv --start 2025-11-04 --end 2
 py -3 .\short_strangle_backtest.py .\data\mpwr_1d.csv --ruleset .\data\short_strangle_rules.json
 ```
 
-The output lists estimated option fills, stock hedge entries and exits, total
+The output lists estimated option fills, total
 estimated P&L, maximum daily-close drawdown, and the busiest dates by ledger row
 count. The `Qty` column uses positive quantities for buys and negative quantities
-for sells, in contracts for options and shares for stock hedges. A full roll has four
+for sells, in contracts. A full roll has four
 option rows for the two buybacks and their two replacements. The terminal report's
 running P&L column reflects cumulative cash flows on closing rows. Daily bars mean fills are
 estimated at the daily close; the result is directional and comparative, not
@@ -631,20 +635,17 @@ execution-accurate. The default ruleset targets a 45-DTE entry on the first
 monthly expiration on or after that target, near 0.25 delta; it targets at
 most 0.20 delta for replacement legs and repositions threatened legs at 0.35
 delta above 28 DTE with no upper limit, and rolls at 20 DTE or less when
-a leg reaches the 0.25 alert delta. It also includes early-reposition, hedge,
+a leg reaches the 0.25 alert delta. It also includes early-reposition,
 low-delta, and temporary-close-review conditions shared with the live spot
 check. The text-mode backtester loads the default ruleset automatically; command-line
 options can override supported defaults for individual runs. Use `--start`
 and `--end` to test a shorter period. If the selected period is shorter than the
 configured volatility warm-up, the backtester uses earlier closes from the same
 CSV and places trades only within the selected dates. The final daily
-bar is reserved for closing positions. A stock hedge cannot be increased while
-open. The backtester exits it on a daily-close retracement from its post-entry
-high, before an option roll/reposition/close, or after the configured maximum
-number of trading bars (three by default). If price continues higher from the
-hedge entry while the short call remains threatened, or the call is still
-threatened at the time limit, it closes the stock hedge and repositions the
-option combo instead.
+bar is reserved for closing positions. The Python and Panopticon OHLC backtests
+do not open stock hedges because the CSVs lack option bid/ask quotes and
+historical excess liquidity. Monte Carlo uses the same Python backtest and
+preserves the live hedge settings in its output.
 
 ### Shared rules module (`short_strangle_rules.py`)
 
@@ -662,7 +663,8 @@ later monthly expiration. Saved optimizer results can also include metrics in
 
 The optional `parameters.hedge_min_spot` defaults to `500` for older rulesets.
 A new stock hedge requires a known spot strictly above that value in the
-underlying's quote currency. Set it to `0` to allow hedges at any positive spot.
+underlying's quote currency. Set it to `0` to allow any positive spot to pass
+the price check.
 Panopticon exposes the setting under **Edit strategy rules → Hedge rules**.
 
 ### Monte Carlo optimizer (`short_strangle_monte_carlo.py`)

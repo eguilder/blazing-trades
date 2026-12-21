@@ -9,6 +9,33 @@ import short_strangle_service as service
 
 
 class ComboSnapshotTests(unittest.TestCase):
+    def test_expensive_open_can_be_deferred_with_a_delta_reducing_stock_hedge(self):
+        expiry = "20270115"
+
+        def option(right, strike):
+            return service.check.Option("TEST", expiry, strike, right, "SMART", multiplier="100", currency="USD")
+
+        legs = {
+            "P": service.DashboardLeg(option("P", 450), -1, delta=-0.22, mid_price=4),
+            "C": service.DashboardLeg(option("C", 600), -1, delta=0.35, mid_price=6),
+        }
+        wing = service.DashboardLeg(option("C", 625), 1, delta=0.025, mid_price=1)
+        replacement = service.DashboardChainQuote(option("C", 615), 0.25, None, None, bid=7, ask=9)
+        args = SimpleNamespace(vol_spike_ratio=1.25, threat_delta=0.35, close_delta=0.45,
+                               hedge_max_call_delta=0.35, target_delta=0.25)
+        rule = service.check.shared_rules.RuleDecision("REPOSITION", (), ("C",))
+        service.check.activate_ruleset(service.check.shared_rules.DEFAULT_RULESET_PATH)
+        with patch.object(service.check, "decision", return_value=rule):
+            result = service.propose_trade(
+                legs, 550, 0.3, args, (), lambda *_: None, lambda *_: [replacement],
+                wings=(wing,), excess_liquidity=8000,
+            )
+        details = service.review_details("Account", "TEST", legs, result, 0.05)
+        self.assertEqual(details["action"], "HEDGE")
+        self.assertEqual(details["tradeShares"], 10)
+        self.assertAlmostEqual(details["current"]["netDelta"], -10.5)
+        self.assertAlmostEqual(details["proposed"]["netDelta"], -0.5)
+
     def test_initial_margin_preview_sends_whole_option_change_as_one_what_if(self):
         expiry = (date.today() + timedelta(days=45)).strftime("%Y%m%d")
         old = service.check.Option("TEST", expiry, 90, "P", "SMART", conId=1, currency="USD")
@@ -71,11 +98,14 @@ class ComboSnapshotTests(unittest.TestCase):
                                             conId=con_id, multiplier="100", currency="USD")
             positions.append(SimpleNamespace(account="Account", contract=contract, position=quantity, avgCost=100))
 
-        def review(ib, symbol, legs, args, stock_positions, *, progress, cache):
+        def review(ib, symbol, legs, args, stock_positions, *, account, wings, progress, cache):
             for leg in legs.values():
                 leg.mid_price = 1
                 leg.theta = -0.4
-            return service.GroupReview(100, 0.25, "HOLD", [], 0, 0, {}, {})
+            for wing in wings:
+                wing.mid_price = 0.5
+                wing.theta = -0.15
+            return service.GroupReview(100, 0.25, "HOLD", [], 0, 0, {}, {}, wings=list(wings))
 
         default = "short_strangle_rules.json"
         alternate = "short_strangle_rules_mpwr.json"
@@ -96,7 +126,6 @@ class ComboSnapshotTests(unittest.TestCase):
             patch.object(service.check, "IB", return_value=ib),
             patch.object(service.check, "activate_ruleset", side_effect=service.check.shared_rules.load_ruleset),
             patch.object(service, "review_group", side_effect=review) as review_group,
-            patch.object(service, "request_position_quote", return_value=(SimpleNamespace(theta=-0.15), 0.5, 0.5)),
             patch.object(service, "PORTFOLIO_WAIT", 1),
         ):
             app = service.create_app(args)

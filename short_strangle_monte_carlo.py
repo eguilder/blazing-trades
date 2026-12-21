@@ -32,9 +32,6 @@ FLOAT_BOUNDS = {
     "alert_delta": (0.18, 0.40),
     "threat_delta": (0.25, 0.55),
     "close_review_delta": (0.35, 0.65),
-    "hedge_max_call_delta": (0.28, 0.55),
-    "hedge_min_untested_delta": (0.10, 0.30),
-    "hedge_max_untested_delta": (0.25, 0.50),
     "vol_spike_ratio": (0.95, 2.00),
     "low_delta_trigger": (0.03, 0.18),
     "low_delta_replace_below": (0.12, 0.30),
@@ -46,7 +43,6 @@ INTEGER_BOUNDS = {
     "entry_dte": (28, 70),
     "roll_dte": (7, 35),
     "early_reposition_max_dte": (18, 45),
-    "hedge_max_hold_days": (1, 5),
     "vol_window": (15, 60),
 }
 
@@ -56,9 +52,6 @@ FLOAT_STEPS = {
     "alert_delta": 0.025,
     "threat_delta": 0.03,
     "close_review_delta": 0.03,
-    "hedge_max_call_delta": 0.03,
-    "hedge_min_untested_delta": 0.025,
-    "hedge_max_untested_delta": 0.03,
     "vol_spike_ratio": 0.12,
     "low_delta_trigger": 0.02,
     "low_delta_replace_below": 0.025,
@@ -70,7 +63,6 @@ INTEGER_STEPS = {
     "entry_dte": 4,
     "roll_dte": 2,
     "early_reposition_max_dte": 2,
-    "hedge_max_hold_days": 1,
     "vol_window": 4,
     "vol_baseline_window": 8,
 }
@@ -80,9 +72,8 @@ SEARCH_GROUPS = {
     "timing": ("entry_dte", "roll_dte", "early_reposition_max_dte", "alert_delta", "threat_delta"),
     "volatility": ("vol_window", "vol_baseline_window", "vol_spike_ratio", "close_review_delta"),
     "management": (
-        "alert_delta", "threat_delta", "hedge_max_call_delta", "hedge_min_untested_delta",
-        "hedge_max_untested_delta", "hedge_max_hold_days", "low_delta_trigger",
-        "low_delta_replace_below", "single_leg_keep_delta_min",
+        "alert_delta", "threat_delta", "low_delta_trigger", "low_delta_replace_below",
+        "single_leg_keep_delta_min",
     ),
 }
 SEARCH_CYCLE = ("local", "entry", "local", "timing", "local", "volatility",
@@ -156,11 +147,6 @@ def normalize_parameters(parameters: dict, bar_count: int, dte_gaps: tuple[int, 
 
     result["threat_delta"] = round(max(result["threat_delta"], result["alert_delta"] + 0.02), 2)
     result["close_review_delta"] = round(max(result["close_review_delta"], result["alert_delta"] + 0.05), 2)
-    result["hedge_max_call_delta"] = round(max(result["hedge_max_call_delta"], result["alert_delta"] + 0.02), 2)
-
-    hedge_min = result["hedge_min_untested_delta"]
-    hedge_max = result["hedge_max_untested_delta"]
-    result["hedge_min_untested_delta"], result["hedge_max_untested_delta"] = sorted((hedge_min, hedge_max))
     result["low_delta_replace_below"] = round(max(
         result["low_delta_replace_below"], result["low_delta_trigger"] + 0.02,
     ), 2)
@@ -236,7 +222,6 @@ def build_args(csv_path: Path, ruleset_path: Path, parameters: dict) -> SimpleNa
         vol_window=int(parameters["vol_window"]),
         vol_baseline_window=int(parameters["vol_baseline_window"]),
         vol_spike_ratio=float(parameters["vol_spike_ratio"]),
-        hedge_max_call_delta=float(parameters["hedge_max_call_delta"]),
         strike_step=5.0,
         multiplier=int(parameters["contract_multiplier"]),
         shares_per_contract=int(parameters["shares_per_contract"]),
