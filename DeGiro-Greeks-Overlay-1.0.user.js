@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         DeGiro Greeks Overlay
 // @namespace    https://github.com/eguilder/blazing-trades
-// @version      1.5.3
+// @version      1.5.4
 // @description  Show option Greeks from local IBKR service
 // @match        https://trader.degiro.nl/trader/*
 // @grant        GM_xmlhttpRequest
@@ -723,7 +723,8 @@
             + ` text-transform:uppercase; font-size:11px; letter-spacing:0.05em;">`
             + `Greeks Summary`
             + `</div>`
-            + summarySection('theta', 'Theta by Ticker', portfolioTheta + thetaLines)
+            + portfolioTheta
+            + summarySection('theta', 'Theta by Ticker', thetaLines)
             + summarySection('premium', 'Premium by Ticker', premiumLines)
             + summarySection('iv', 'Implied Volatility', ivLines)
             + summarySection('position-volatility', 'Positions Volatility', positionVolLines)
