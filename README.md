@@ -199,7 +199,8 @@ include `1m`, `5m`, `15m`, `30m`, `1h`, `2h`, `4h`, `8h`, and `1d`.
 
 TWS or IB Gateway must be running with API access enabled. Delayed data is the
 default, and regular trading hours are used unless `--include-extended-hours`
-is supplied.
+is supplied. The historical downloader uses client ID `782` by default. Set
+`--client-id` or `IB_HISTORICAL_CLIENT_ID` if you run multiple downloads at once.
 
 ```powershell
 py -3 .\ibkr_historical.py MPWR 1y 1d --output .\data\mpwr_1d.csv
@@ -487,11 +488,15 @@ Open [Positions](http://127.0.0.1:8088/) or go directly to
 | Option | Default | Purpose |
 |---|---|---|
 | `--web-port` | `8088` | HTTP port for the dashboard |
-| `--host`, `--port`, `--client-id` | `127.0.0.1`, `7496`, `780` | TWS or Gateway API connection. Use a distinct client ID when running another IBKR tool concurrently. |
+| `--host`, `--port`, `--client-id` | `127.0.0.1`, `7496`, `783` | TWS or Gateway API connection. Use a distinct client ID for each dashboard instance. |
 | `--market-data-type` | `4` (delayed-frozen) | Use `1` for live, `2` for frozen, or `3` for delayed quotes. |
 | `--ruleset` | `data/short_strangle_rules.json` | Initial Positions ruleset |
 | `--account`, `--symbol` | All accounts and symbols | Limit the Positions view |
 | `--debug` | Off | Log connection, position retrieval, option quote batches, decisions, and total refresh time |
+
+Use `IB_STRANGLE_SERVICE_CLIENT_ID` to set the dashboard's client ID separately
+from the standalone spot check. The dashboard also accepts the legacy
+`IB_STRANGLE_CLIENT_ID` override if its own variable is unset.
 
 #### Positions
 

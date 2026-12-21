@@ -18,9 +18,10 @@ from types import SimpleNamespace
 from typing import Iterable
 
 from flask import Flask, Response, abort, jsonify, request
-from ib_insync import ComboLeg, Contract, MarketOrder, RequestError
 
+# The spot-check module sets up the asyncio event loop required by ib_insync.
 import short_strangle_spot_check as check
+from ib_insync import ComboLeg, Contract, MarketOrder, RequestError
 from ibkr_option_greeks import extrinsic_premium, option_premium, safe_int
 
 
@@ -40,7 +41,9 @@ def add_spot_check_arguments(parser: argparse.ArgumentParser, default_ruleset: P
     parser.add_argument("--symbol", help="Only inspect this underlying; default is all portfolio underlyings")
     parser.add_argument("--host", default=check.DEFAULT_HOST)
     parser.add_argument("--port", type=int, default=check.DEFAULT_PORT)
-    parser.add_argument("--client-id", type=int, default=check.DEFAULT_CLIENT_ID)
+    parser.add_argument("--client-id", type=int,
+                        default=int(os.getenv("IB_STRANGLE_SERVICE_CLIENT_ID", os.getenv("IB_STRANGLE_CLIENT_ID", "783"))),
+                        help="IBKR client ID, unique per connection (default: %(default)s)")
     parser.add_argument("--exchange", default=check.DEFAULT_EXCHANGE, help="Option exchange fallback")
     parser.add_argument("--stock-exchange", default=check.DEFAULT_STOCK_EXCHANGE)
     parser.add_argument("--currency", default=check.DEFAULT_CURRENCY)

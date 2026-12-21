@@ -75,7 +75,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--host", default=os.getenv("IB_HOST", "127.0.0.1"))
     parser.add_argument("--port", type=int, default=int(os.getenv("IB_PORT", "7496")))
     parser.add_argument(
-        "--client-id", type=int, default=int(os.getenv("IB_HISTORICAL_CLIENT_ID", "780"))
+        "--client-id", type=int, default=int(os.getenv("IB_HISTORICAL_CLIENT_ID", "782")),
+        help="IBKR client ID, unique per connection (default: %(default)s)",
     )
     parser.add_argument("--exchange", default=os.getenv("IB_STOCK_EXCHANGE", "SMART"))
     parser.add_argument("--currency", default=os.getenv("IB_STOCK_CURRENCY", "USD"))
@@ -255,7 +256,7 @@ def main() -> int:
     args = parse_args()
     contract = Stock(args.ticker.upper(), args.exchange, args.currency)
     ib = IB()
-    print(f"Connecting to IBKR at {args.host}:{args.port}...")
+    print(f"Connecting to IBKR at {args.host}:{args.port} with client ID {args.client_id}...")
     ib.connect(args.host, args.port, clientId=args.client_id, timeout=10)
     ib.reqMarketDataType(args.market_data_type)
     try:
