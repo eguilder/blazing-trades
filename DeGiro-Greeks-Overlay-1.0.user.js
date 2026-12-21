@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         DeGiro Greeks Overlay
 // @namespace    https://github.com/eguilder/blazing-trades
-// @version      1.5.7
+// @version      1.5.8
 // @description  Show option Greeks from local IBKR service
 // @match        https://trader.degiro.nl/trader/*
 // @grant        GM_xmlhttpRequest
@@ -582,6 +582,16 @@
         return '#60a5fa';
     }
 
+    function netSyntheticValueColor(value) {
+        if (value == null) return '#94a3b8';
+        const magnitude = Math.abs(value);
+        if (magnitude >= 35000) return '#f87171';
+        if (magnitude >= 25000) return '#fb923c';
+        if (magnitude >= 15000) return '#4ade80';
+        if (magnitude > 10000) return '#facc15';
+        return '#ffffff';
+    }
+
     function showLoading() {
 
         const bar = ensurePanel();
@@ -745,9 +755,9 @@
             ? availableValues.reduce((total, [, value]) => total + value, 0)
             : null;
         const totalLabel = totalValue != null && availableValues.length < syntheticValues.length
-            ? 'Total Synthetic Share Value (partial)'
-            : 'Total Synthetic Share Value';
-        const totalColor = totalValue == null ? '#94a3b8' : totalValue >= 0 ? '#4ade80' : '#f87171';
+            ? 'Net Synthetic Value (partial)'
+            : 'Net Synthetic Value';
+        const totalColor = netSyntheticValueColor(totalValue);
 
         const timestamp =
             fetchedAt
@@ -783,9 +793,9 @@
             + summarySection('synthetic-value', 'Synthetic Share Value', syntheticValueLines)
             + `</div>`
             + `<div style="flex-shrink:0; border-top:1px solid #334155; margin-top:8px; padding-top:6px;">`
-            + `<div style="display:flex; justify-content:space-between; gap:16px; font-weight:bold;">`
-            + `<span>${totalLabel}</span>`
-            + `<span style="color:${totalColor}; white-space:nowrap;">${totalValue == null ? '&mdash;' : euroFormat.format(totalValue)}</span></div>`
+            + `<div style="display:flex; justify-content:space-between; gap:16px;">`
+            + `<span style="color:#94a3b8;">${totalLabel}</span>`
+            + `<span style="color:${totalColor}; font-weight:bold; white-space:nowrap;">${totalValue == null ? '&mdash;' : euroFormat.format(totalValue)}</span></div>`
             + `<div style="color:#475569; font-size:11px; text-align:right;">Updated ${timestamp}</div></div>`;
     }
 
