@@ -15,6 +15,7 @@ import hashlib
 import json
 import math
 import random
+import re
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -87,6 +88,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("csv", type=Path, help="Daily OHLC CSV from ibkr_historical.py")
     parser.add_argument("iterations", type=int, help="Number of rulesets to evaluate, including the starting ruleset")
     parser.add_argument("--ruleset", type=Path, required=True, help="Starting strategy ruleset JSON")
+    parser.add_argument("--ticker", help="Ticker for the saved ruleset title (default: inferred from the CSV filename)")
     parser.add_argument(
         "--cost-per-trade", type=float, default=DEFAULT_COST_PER_TRADE,
         help="Estimated cost per ledger fill in PnL currency units (default: %(default)g)",
@@ -273,6 +275,7 @@ def result_rank(result: dict) -> tuple[float, int]:
 def main() -> int:
     cli = parse_args()
     csv_path = cli.csv.expanduser().resolve()
+    ticker = (cli.ticker or "").strip() or re.sub(r"_\d+[mhdw]$", "", cli.csv.stem, flags=re.IGNORECASE)
     bars = backtest.read_bars(csv_path)
     starting_path = cli.ruleset.expanduser().resolve()
     base_ruleset = shared_rules.load_ruleset(starting_path)
@@ -363,7 +366,7 @@ def main() -> int:
                 )
 
     output_ruleset = copy.deepcopy(best["candidate"])
-    output_ruleset["name"] = f"{base_ruleset.get('name', 'Short Strangle Strategy')} - Optimized"
+    output_ruleset["name"] = f"{ticker.upper()} Short Strangle"
     output_ruleset["optimization_result"] = {
         "dataset": csv_path.name,
         "evaluations": cli.iterations,
