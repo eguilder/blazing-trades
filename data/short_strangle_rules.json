@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "name": "Short Strangle Strategy",
+  "name": "Default Short Strangle",
   "parameters": {
     "entry_dte": 45,
     "entry_delta": 0.25,

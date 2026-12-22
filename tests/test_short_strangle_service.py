@@ -61,6 +61,7 @@ class ComboSnapshotTests(unittest.TestCase):
         self.assertEqual([(leg.conId, leg.action, leg.ratio) for leg in contract.comboLegs],
                          [(1, "BUY", 1), (2, "SELL", 1)])
         self.assertEqual((order.account, order.action, order.totalQuantity), ("Account", "BUY", 3))
+        self.assertEqual(order.tif, "DAY")
         self.assertTrue(order.whatIf)
         self.assertFalse(ib.RaiseRequestErrors)
         self.assertEqual(service.review_details("Account", "TEST", legs, review, 0.05)["initMarginChange"], -275.0)

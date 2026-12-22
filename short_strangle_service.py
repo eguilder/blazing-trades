@@ -542,7 +542,8 @@ def preview_initial_margin(ib, account, symbol, currency, legs, review, stock_po
                     raise ValueError("IBKR requires whole option contracts for this margin preview.")
                 changes.extend(((leg.contract, -int(leg.quantity)), (replacement.contract, int(leg.quantity))))
             contract, action, quantity = await option_margin_combo(ib, symbol, currency, changes, args.exchange)
-        order = MarketOrder(action, quantity, account=account, whatIf=True)
+        # A blank TIF makes TWS apply its preset and emit warning 10349.
+        order = MarketOrder(action, quantity, account=account, tif="DAY", whatIf=True)
         return await ib.whatIfOrderAsync(contract, order)
 
     raise_request_errors = ib.RaiseRequestErrors
