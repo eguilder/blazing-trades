@@ -22,29 +22,28 @@ from types import SimpleNamespace
 
 import short_strangle_backtest as backtest
 import short_strangle_rules as shared_rules
-from short_strangle_backtest import marked_pnl_curve, max_drawdown
 
 DEFAULT_COST_PER_TRADE = 100.0
 
 
 FLOAT_BOUNDS = {
-    "entry_delta": (0.10, 0.35),
-    "replacement_delta": (0.07, 0.30),
-    "alert_delta": (0.18, 0.40),
-    "threat_delta": (0.25, 0.55),
-    "close_review_delta": (0.35, 0.65),
-    "vol_spike_ratio": (0.95, 2.00),
-    "low_delta_trigger": (0.03, 0.18),
-    "low_delta_replace_below": (0.12, 0.30),
-    "single_leg_keep_delta_min": (0.08, 0.25),
-    "low_delta_replacement_target": (0.15, 0.35),
+    "entry_delta": (0.05, 0.50),
+    "replacement_delta": (0.03, 0.50),
+    "alert_delta": (0.10, 0.55),
+    "threat_delta": (0.15, 0.75),
+    "close_review_delta": (0.20, 0.85),
+    "vol_spike_ratio": (0.80, 3.00),
+    "low_delta_trigger": (0.01, 0.25),
+    "low_delta_replace_below": (0.05, 0.45),
+    "single_leg_keep_delta_min": (0.04, 0.40),
+    "low_delta_replacement_target": (0.08, 0.55),
 }
 
 INTEGER_BOUNDS = {
-    "entry_dte": (28, 70),
-    "roll_dte": (7, 35),
-    "early_reposition_max_dte": (18, 45),
-    "vol_window": (15, 60),
+    "entry_dte": (21, 120),
+    "roll_dte": (3, 60),
+    "early_reposition_max_dte": (12, 90),
+    "vol_window": (7, 100),
 }
 
 FLOAT_STEPS = {
@@ -77,8 +76,8 @@ SEARCH_GROUPS = {
         "single_leg_keep_delta_min",
     ),
 }
-SEARCH_CYCLE = ("local", "entry", "local", "timing", "local", "volatility",
-                "local", "management", "restart", "restart")
+SEARCH_CYCLE = ("local", "entry", "mixed", "timing", "local", "volatility",
+                "restart", "management", "mixed", "restart")
 
 
 def parse_args() -> argparse.Namespace:
@@ -179,7 +178,12 @@ def mutate(
     keys = list(FLOAT_BOUNDS) + list(INTEGER_BOUNDS) + ["vol_baseline_window"]
 
     if pattern != "local":
-        changed = rng.sample(keys, rng.randint(12, len(keys))) if pattern == "restart" else SEARCH_GROUPS[pattern]
+        if pattern == "restart":
+            changed = rng.sample(keys, rng.randint(12, len(keys)))
+        elif pattern == "mixed":
+            changed = rng.sample(keys, rng.randint(5, 10))
+        else:
+            changed = SEARCH_GROUPS[pattern]
         for key in changed:
             bounds = (
                 FLOAT_BOUNDS.get(key)
@@ -203,8 +207,8 @@ def mutate(
     gaps = reposition_gaps(parent)
     if align_dte:
         gaps = (0, 0)
-    elif pattern in {"timing", "restart"}:
-        gaps = rng.randint(0, 12), rng.randint(0, 12)
+    elif pattern in {"timing", "mixed", "restart"}:
+        gaps = rng.randint(0, 24), rng.randint(0, 24)
     return normalize_parameters(candidate, bar_count, gaps)
 
 
@@ -247,22 +251,12 @@ def evaluate(
     selected = backtest.activate_ruleset(temporary_ruleset)
     args = build_args(csv_path, temporary_ruleset, selected["parameters"])
     trades, total_pnl, _ = backtest.run_backtest(bars, args)
-    curve = marked_pnl_curve(bars, trades, args)
-    drawdown = max_drawdown(curve)
-    trade_count = len(trades)
-    trade_cost = trade_count * cost_per_trade
-    net_pnl = total_pnl - trade_cost
     trade_pattern = tuple(
         (t.day, t.action, t.leg, t.expiry, t.strike, round(abs(t.cash_flow / t.spot)) if t.leg == "STOCK" else 1)
         for t in trades
     )
     return {
-        "total_pnl": total_pnl,
-        "net_pnl": net_pnl,
-        "max_drawdown": drawdown,
-        "score": net_pnl - drawdown,
-        "trades": trade_count,
-        "trade_cost": trade_cost,
+        **backtest.summarize_results(bars, trades, total_pnl, args, cost_per_trade),
         "trade_pattern": hashlib.blake2b(repr(trade_pattern).encode(), digest_size=16).digest(),
         "candidate": candidate_ruleset,
     }
@@ -289,7 +283,7 @@ def main() -> int:
         output_path = csv_path.with_name(f"{csv_path.stem}_refined_rules.json")
     print(f"Starting ruleset: {starting_path}")
     print(f"Estimated cost per trade row: {cli.cost_per_trade:,.2f}")
-    print(f"Search seed: {cli.seed}. Mixing local changes, grouped changes, and broad restarts.")
+    print(f"Search seed: {cli.seed}. Mixing local changes, grouped changes, mixed mutations, and broad restarts.")
     if cli.align_dte:
         print("Generated candidates use contiguous DTE windows.")
     rng = random.Random(cli.seed)
@@ -369,6 +363,8 @@ def main() -> int:
     output_ruleset["name"] = f"{ticker.upper()} Short Strangle"
     output_ruleset["optimization_result"] = {
         "dataset": csv_path.name,
+        "start": bars[0].day.isoformat(),
+        "end": bars[-1].day.isoformat(),
         "evaluations": cli.iterations,
         "search_seed": cli.seed,
         "distinct_trade_ledgers": len(trade_patterns),

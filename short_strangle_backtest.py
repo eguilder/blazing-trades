@@ -66,12 +66,13 @@ class Trade:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Approximate daily-bar backtest for the short-strangle rules."
+        description="Approximate daily-bar backtest for the short-strangle rules.",
+        epilog="With no date flags, a fitted ruleset replays its saved dates on the fitted CSV.",
     )
     parser.add_argument("csv", type=Path, help="OHLC CSV from ibkr_historical.py")
     parser.add_argument("--ruleset", type=Path, default=shared_rules.RULESET_PATH,
                         help="Ruleset JSON to use (default: selected by SHORT_STRANGLE_RULESET or repository ruleset)")
-    parser.add_argument("--start", help="Backtest start date YYYY-MM-DD; default is last year in the CSV")
+    parser.add_argument("--start", "--start-date", help="Backtest start date YYYY-MM-DD (default: fit window or last year)")
     parser.add_argument("--end", help="Backtest end date YYYY-MM-DD; default is latest date in the CSV")
     parser.add_argument("--entry-dte", type=int, help="Calendar DTE for each new strangle")
     parser.add_argument("--entry-delta", type=float, help="Absolute delta target for new legs")
@@ -88,12 +89,21 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--strike-step", type=float, default=5.0, help="Synthetic option strike increment (default: 5)")
     parser.add_argument("--multiplier", type=int)
     parser.add_argument("--shares-per-contract", type=int)
+    parser.add_argument("--cost-per-trade", type=float,
+                        help="Estimated cost per ledger row (default: fitted cost for this ruleset, or zero)")
     args = parser.parse_args()
     try:
         args.ruleset = args.ruleset.expanduser().resolve()
-        parameters = activate_ruleset(args.ruleset)["parameters"]
+        ruleset = activate_ruleset(args.ruleset)
+        parameters = ruleset["parameters"]
     except (OSError, ValueError, RuntimeError) as exc:
         parser.error(f"could not load ruleset {args.ruleset}: {exc}")
+    fit = ruleset.get("optimization_result")
+    args.optimization_result = fit if isinstance(fit, dict) else {}
+    if args.cost_per_trade is None:
+        args.cost_per_trade = args.optimization_result.get("cost_per_trade", 0.0)
+    if type(args.cost_per_trade) not in (int, float) or not math.isfinite(args.cost_per_trade) or args.cost_per_trade < 0:
+        parser.error("cost per trade must be finite and nonnegative")
     for destination in (
         "entry_dte", "entry_delta", "alert_delta", "threat_delta", "close_review_delta",
         "replacement_delta", "vol_window", "vol_baseline_window", "vol_spike_ratio",
@@ -102,6 +112,8 @@ def parse_args() -> argparse.Namespace:
         if getattr(args, destination) is None:
             key = "contract_multiplier" if destination == "multiplier" else destination
             setattr(args, destination, parameters[key])
+    for destination in ("entry_dte", "vol_window", "vol_baseline_window", "multiplier", "shares_per_contract"):
+        setattr(args, destination, int(getattr(args, destination)))
     return args
 
 
@@ -122,8 +134,15 @@ def read_bars(path: Path) -> list[Bar]:
 def select_period(bars: list[Bar], args: argparse.Namespace) -> list[Bar]:
     if not bars:
         raise ValueError("CSV contains no daily bars")
-    end = datetime.strptime(args.end, "%Y-%m-%d").date() if args.end else bars[-1].day
-    start = datetime.strptime(args.start, "%Y-%m-%d").date() if args.start else end - timedelta(days=365)
+    start_date, end_date = args.start, args.end
+    fit = getattr(args, "optimization_result", {})
+    fitted_csv = fit.get("dataset")
+    if start_date is None and end_date is None and fitted_csv and fitted_csv == args.csv.name:
+        # Older optimizer output evaluated the full CSV and recorded only its name.
+        start_date = fit.get("start") or bars[0].day.isoformat()
+        end_date = fit.get("end") or bars[-1].day.isoformat()
+    end = date.fromisoformat(end_date) if end_date else bars[-1].day
+    start = date.fromisoformat(start_date) if start_date else end - timedelta(days=365)
     selected = [bar for bar in bars if start <= bar.day <= end]
     if len(selected) < 2:
         raise ValueError("The selected period must contain at least two daily bars")
@@ -536,10 +555,38 @@ def max_drawdown(curve: list[float]) -> float:
     return drawdown
 
 
+def summarize_results(
+    bars: list[Bar], trades: list[Trade], pnl: float, args: argparse.Namespace, cost_per_trade: float,
+    *, warmup: Sequence[Bar] = (),
+) -> dict[str, float | int]:
+    drawdown = max_drawdown(marked_pnl_curve(bars, trades, args, warmup=warmup))
+    trade_cost = len(trades) * cost_per_trade
+    net_pnl = pnl - trade_cost
+    return {
+        "total_pnl": pnl,
+        "net_pnl": net_pnl,
+        "max_drawdown": drawdown,
+        "score": net_pnl - drawdown,
+        "trades": len(trades),
+        "trade_cost": trade_cost,
+    }
+
+
 def print_report(trades: list[Trade], pnl: float, messages: list[str], bars: list[Bar], args: argparse.Namespace,
-                 *, warmup: Sequence[Bar] = ()) -> None:
+                 *, warmup: Sequence[Bar] = (), all_bars: Sequence[Bar] = ()) -> None:
     print(f"Backtest period: {bars[0].day} to {bars[-1].day} ({len(bars)} daily bars)")
     print(f"Ruleset: {args.ruleset}")
+    if all_bars:
+        print(f"Input CSV: {args.csv} ({all_bars[0].day} to {all_bars[-1].day}, {len(all_bars)} daily bars)")
+    fit = getattr(args, "optimization_result", {})
+    if fitted_csv := fit.get("dataset"):
+        print(f"Fitted on: {fitted_csv}")
+        if fit.get("start") and fit.get("end"):
+            print(f"Fitted window: {fit['start']} to {fit['end']}")
+        else:
+            print("Fitted window: full CSV (older fit)")
+        if args.csv.name != fitted_csv:
+            print("Dataset comparison: cross-dataset backtest. The optimizer used a different CSV.")
     print("Approximation: daily closes + Black-Scholes prices using rolling realized volatility; no historical option quotes.")
     if warmup:
         print(f"Volatility warm-up: {len(warmup)} daily bars before the backtest period")
@@ -583,8 +630,13 @@ def print_report(trades: list[Trade], pnl: float, messages: list[str], bars: lis
         )
         print(rendered + " | " + row[-1])
     print("\nSUMMARY")
-    print(f"Estimated P&L: {format_money(pnl)}")
-    print(f"Max Drawdown: {format_money(max_drawdown(marked_pnl_curve(bars, trades, args, warmup=warmup)))}")
+    cost_per_trade = getattr(args, "cost_per_trade", 0.0)
+    metrics = summarize_results(bars, trades, pnl, args, cost_per_trade, warmup=warmup)
+    print(f"Gross P&L: {format_money(metrics['total_pnl'])}")
+    print(f"Estimated costs: {format_money(metrics['trade_cost'])} ({format_money(cost_per_trade)} per trade row)")
+    print(f"Net P&L: {format_money(metrics['net_pnl'])}")
+    print(f"Gross Max Drawdown: {format_money(metrics['max_drawdown'])}")
+    print(f"Selection score: {format_money(metrics['score'])} (net P&L - gross max drawdown)")
     print(f"Trade cash-flow rows: {len(trades)}")
     busiest = active_day_summary(trades)
     print("\nMOST ACTIVE DAYS (non-exit ledger action rows)")
@@ -602,7 +654,7 @@ def main() -> int:
     bars = select_period(all_bars, args)
     warmup = volatility_warmup(all_bars, bars, args)
     trades, pnl, messages = run_backtest(bars, args, warmup=warmup)
-    print_report(trades, pnl, messages, bars, args, warmup=warmup)
+    print_report(trades, pnl, messages, bars, args, warmup=warmup, all_bars=all_bars)
     return 0
 
 

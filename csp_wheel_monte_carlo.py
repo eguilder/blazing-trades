@@ -10,25 +10,44 @@ import re
 from dataclasses import asdict, replace
 from pathlib import Path
 
-from csp_wheel_backtest import Rules, add_backtest_arguments, load_rules, read_bars, run_backtest
+from csp_wheel_backtest import (
+    COMMISSION_PER_TRADE, DEFAULT_RULESET_PATH, MAX_ROLL_DTE, Backtest, Rules,
+    add_backtest_arguments, load_rules, read_bars,
+    realized_volatility_series, run_backtest,
+)
 
 
-def candidate_rules(rules: Rules, rng: random.Random, broad: bool) -> Rules:
+def search_bounds(rules: Rules, warmup_bars: int) -> dict[str, tuple[int, int, int]]:
     bounds = {
         "target_delta": (5, 90, 5),
+        "roll_delta": (6, 99, 5),
+        "rv_days": (5, min(max(60, rules.rv_days), warmup_bars - 20), 4),
+        "regime_days": (20, min(max(126, rules.regime_days), warmup_bars - 5), 9),
         "regime_percentile": (1, 99, 8),
         "entry_dte": (20, 40, 4),
-        "entry_spacing": (1, max(20, rules.entry_spacing), 2),
+        "entry_spacing": (1, max(60, rules.entry_spacing), 4),
     }
     if rules.enable_rolls:
-        bounds.update(roll_delta=(6, 99, 5), roll_dte=(21, 120, 7))
+        bounds["roll_dte"] = (21, MAX_ROLL_DTE, 14)
+    return bounds
+
+
+def candidate_rules(
+    rules: Rules, rng: random.Random, bounds: dict[str, tuple[int, int, int]],
+    warmup_bars: int, radius_scale: int | None,
+) -> Rules:
+    if radius_scale is None:
+        names = bounds
+    else:
+        names = rng.sample(tuple(bounds), rng.randint(1, 3 if radius_scale == 1 else 5))
     changes = {}
-    for name in rng.sample(tuple(bounds), len(bounds) if broad else rng.randint(1, 3)):
+    for name in names:
         minimum, maximum, radius = bounds[name]
         current = getattr(rules, name)
         if name.endswith("_delta"):
             current = round(current * 100)
-        if not broad:
+        if radius_scale is not None:
+            radius *= radius_scale
             minimum, maximum = max(minimum, current - radius), min(maximum, current + radius)
         value = rng.randint(minimum, maximum)
         changes[name] = value / 100 if name.endswith("_delta") else value
@@ -36,7 +55,23 @@ def candidate_rules(rules: Rules, rng: random.Random, broad: bool) -> Rules:
     threshold = changes.get("roll_delta", rules.roll_delta)
     if target >= threshold:
         changes["target_delta"] = max(0.05, min(0.90, round(threshold - 0.01, 2)))
+    rv_days = changes.get("rv_days", rules.rv_days)
+    if rv_days + changes.get("regime_days", rules.regime_days) > warmup_bars:
+        changes["regime_days"] = warmup_bars - rv_days
     return replace(rules, **changes)
+
+
+def rank(result: Backtest) -> tuple[float, float, int]:
+    return result.pnl - result.max_drawdown, result.pnl, -len(result.events)
+
+
+def trade_ledger(result: Backtest) -> tuple:
+    return tuple((event.day, event.action, event.put, event.replacement) for event in result.events)
+
+
+def progress_metrics(result: Backtest, gross_pnl: float) -> str:
+    return (f"gross PnL {gross_pnl:,.2f}, net PnL {result.pnl:,.2f}, "
+            f"net max drawdown {result.max_drawdown:,.2f}, trade rows {len(result.events):,}")
 
 
 def main() -> int:
@@ -62,31 +97,68 @@ def main() -> int:
         bars = read_bars(csv_path)
         base_rules = load_rules(starting_path)
         best_rules = base_rules
-        best = run_backtest(bars, base_rules, args.start, args.end)
+        realized_by_window = {base_rules.rv_days: realized_volatility_series(bars, base_rules.rv_days)}
+        best = run_backtest(bars, base_rules, args.start, args.end, realized=realized_by_window[base_rules.rv_days])
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
 
-    def rank(result):
-        return result.pnl - result.max_drawdown, result.pnl, -len(result.events)
-
+    evaluation_start, evaluation_end = best.first_day, best.last_day
+    warmup_bars = sum(bar.day < evaluation_start for bar in bars)
+    bounds = search_bounds(base_rules, warmup_bars)
     rng = random.Random(args.seed)
     best_rank = rank(best)
+    starting_score = best_rank[0]
+    best_cost = sum(event.execution_cost(base_rules.half_spread) for event in best.events)
+    best_gross = highest_gross = best.pnl + best_cost
+    lowest_drawdown = best.max_drawdown
     seen = {base_rules}
-    print(f"Evaluation 1/{args.iterations} | Starting score {best_rank[0]:,.2f}")
+    starting_ledger = trade_ledger(best)
+    distinct_ledgers = {starting_ledger}
+    elite = {starting_ledger: (best_rank, base_rules)}
+    print(f"Starting ruleset: {starting_path or DEFAULT_RULESET_PATH}")
+    print(f"Modeled costs: ${COMMISSION_PER_TRADE:.2f} commission per sell or roll, "
+          f"{base_rules.half_spread:.2f} half-spread per share per option leg")
+    print(f"Search seed: {args.seed}. Mixing local changes, wider mutations, and broad restarts.")
+    print(f"Evaluation 1/{args.iterations} (starting ruleset): {progress_metrics(best, best_gross)}, "
+          f"score {starting_score:,.2f}", flush=True)
     for iteration in range(2, args.iterations + 1):
+        mode = iteration % 4
         for _ in range(300):
-            broad = iteration % 5 == 0
-            candidate = candidate_rules(base_rules if broad else best_rules, rng, broad)
+            if mode == 0:
+                parent, radius = base_rules, None
+            elif mode == 1:
+                parent, radius = best_rules, 1
+            else:
+                _, parent = rng.choice(tuple(elite.values()))
+                radius = 1 if mode == 2 else 3
+            candidate = candidate_rules(parent, rng, bounds, warmup_bars, radius)
             if candidate not in seen:
                 break
         else:
             parser.error("Could not find another distinct candidate. Try fewer evaluations.")
         seen.add(candidate)
-        result = run_backtest(bars, candidate, args.start, args.end)
-        if rank(result) > best_rank:
-            best_rules, best, best_rank = candidate, result, rank(result)
+        if candidate.rv_days not in realized_by_window:
+            realized_by_window[candidate.rv_days] = realized_volatility_series(bars, candidate.rv_days)
+        result = run_backtest(bars, candidate, evaluation_start, evaluation_end,
+                              realized=realized_by_window[candidate.rv_days])
+        candidate_rank = rank(result)
+        cost = sum(event.execution_cost(candidate.half_spread) for event in result.events)
+        gross_pnl = result.pnl + cost
+        highest_gross = max(highest_gross, gross_pnl)
+        lowest_drawdown = min(lowest_drawdown, result.max_drawdown)
+        ledger = trade_ledger(result)
+        distinct_ledgers.add(ledger)
+        if ledger not in elite or candidate_rank > elite[ledger][0]:
+            elite[ledger] = (candidate_rank, candidate)
+            if len(elite) > 16:
+                del elite[min(elite, key=lambda key: elite[key][0])]
+        if candidate_rank > best_rank:
+            best_rules, best, best_rank = candidate, result, candidate_rank
+            best_cost, best_gross = cost, gross_pnl
         if iteration % max(1, args.iterations // 10) == 0 or iteration == args.iterations:
-            print(f"Evaluation {iteration}/{args.iterations} | Best score {best_rank[0]:,.2f}")
+            print(f"Evaluation {iteration}/{args.iterations}: best score {best_rank[0]:,.2f} "
+                  f"({progress_metrics(best, best_gross)}); {len(distinct_ledgers):,} distinct trade ledgers",
+                  flush=True)
 
     ticker = (args.ticker or "").strip() or re.sub(r"_\d+[mhdw]$", "", args.csv.stem, flags=re.IGNORECASE)
     ruleset = {
@@ -99,9 +171,13 @@ def main() -> int:
             "start": best.first_day.isoformat(),
             "end": best.last_day.isoformat(),
             "evaluations": len(seen),
+            "distinct_trade_ledgers": len(distinct_ledgers),
             "seed": args.seed,
-            "objective": "maximize marked P&L after modeled trading costs minus maximum drawdown",
+            "objective": "maximize net marked P&L minus net maximum daily-close drawdown",
+            "starting_score": round(starting_score, 2),
             "pnl": round(best.pnl, 2),
+            "gross_pnl": round(best_gross, 2),
+            "estimated_trade_cost": round(best_cost, 2),
             "max_drawdown": round(best.max_drawdown, 2),
             "score": round(best_rank[0], 2),
             "events": len(best.events),
@@ -111,8 +187,17 @@ def main() -> int:
         output.write_text(json.dumps(ruleset, indent=2) + "\n", encoding="utf-8")
     except OSError as exc:
         parser.error(str(exc))
-    print(f"Marked P&L {best.pnl:,.2f} | Max drawdown {best.max_drawdown:,.2f}")
-    print(f"Ruleset saved to {output}")
+    print("\nBEST RULESET")
+    print(f"Gross PnL:       {best_gross:,.2f}")
+    print(f"Estimated costs: {best_cost:,.2f}")
+    print(f"Net PnL:         {best.pnl:,.2f}")
+    print(f"Net max drawdown: {best.max_drawdown:,.2f}")
+    print(f"Selection score: {best_rank[0]:,.2f}  (net PnL - net max drawdown)")
+    print(f"Trade rows:      {len(best.events):,}")
+    print(f"Distinct trade ledgers: {len(distinct_ledgers):,} of {args.iterations:,} evaluations")
+    print(f"Best gross PnL:  {highest_gross:,.2f}")
+    print(f"Lowest drawdown: {lowest_drawdown:,.2f}")
+    print(f"Ruleset saved:   {output}")
     return 0
 
 

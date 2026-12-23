@@ -15,6 +15,7 @@ from statistics import pstdev
 
 SHARES_PER_CONTRACT = 100
 COMMISSION_PER_TRADE = 0.50
+MAX_ROLL_DTE = 240
 DEFAULT_RULESET_PATH = Path(__file__).resolve().parent / "data" / "csp_wheel_rules.json"
 
 
@@ -42,7 +43,7 @@ class Rules:
     def __post_init__(self):
         for name, minimum, maximum in (
             ("lookback_days", 30, None), ("rv_days", 5, None), ("regime_days", 20, None),
-            ("regime_percentile", 1, 99), ("entry_dte", 20, 40), ("roll_dte", 21, 120),
+            ("regime_percentile", 1, 99), ("entry_dte", 20, 40), ("roll_dte", 21, MAX_ROLL_DTE),
             ("tranche_size", 1, 20), ("entry_spacing", 1, None), ("contract_limit", 1, 20),
         ):
             value = getattr(self, name)
@@ -68,7 +69,7 @@ class Rules:
             raise ValueError("enable_rolls must be true or false.")
 
 
-def load_rules(path: Path | None = None) -> Rules:
+def load_ruleset(path: Path | None = None) -> tuple[Rules, dict]:
     path = DEFAULT_RULESET_PATH if path is None else path
     ruleset = json.loads(path.read_text(encoding="utf-8-sig"))
     if not isinstance(ruleset, dict) or ruleset.get("schema_version") != 1 or ruleset.get("strategy") != "csp_wheel":
@@ -79,9 +80,15 @@ def load_rules(path: Path | None = None) -> Rules:
     # Older rulesets recorded per-contract fees before commission became fixed.
     parameters.pop("fee", None)
     try:
-        return Rules(**parameters)
+        rules = Rules(**parameters)
     except TypeError as exc:
         raise ValueError(f"Invalid CSP wheel parameters: {exc}") from exc
+    fit = ruleset.get("optimization_result")
+    return rules, fit if isinstance(fit, dict) else {}
+
+
+def load_rules(path: Path | None = None) -> Rules:
+    return load_ruleset(path)[0]
 
 
 @dataclass(frozen=True)
@@ -114,12 +121,17 @@ class Volatility:
         return self.realized >= self.threshold
 
 
-def volatility_series(bars: list[Bar], rules: Rules) -> list[Volatility | None]:
+def realized_volatility_series(bars: list[Bar], window: int) -> list[float]:
     returns = [math.log(current.close / previous.close) for previous, current in zip(bars, bars[1:])]
-    realized = [
-        pstdev(returns[index - rules.rv_days:index]) * math.sqrt(252)
-        for index in range(rules.rv_days, len(bars))
+    return [
+        pstdev(returns[index - window:index]) * math.sqrt(252)
+        for index in range(window, len(bars))
     ]
+
+
+def volatility_series(bars: list[Bar], rules: Rules, *, realized: list[float] | None = None) -> list[Volatility | None]:
+    if realized is None:
+        realized = realized_volatility_series(bars, rules.rv_days)
     rank = math.ceil(rules.regime_days * rules.regime_percentile / 100) - 1
     readings: list[Volatility | None] = [None] * min(len(bars), rules.rv_days + rules.regime_days)
     for index in range(rules.regime_days, len(realized)):
@@ -201,10 +213,18 @@ class Event:
     fees: float = 0.0
     spot: float | None = None
     running_pnl: float | None = None
+    open_puts: int | None = None
+    assigned_shares: int | None = None
 
     @property
     def cash(self) -> float:
         return self.sell_credit - self.buyback_cost - self.fees
+
+    def execution_cost(self, half_spread: float) -> float:
+        if self.action not in {"SELL", "ROLL"}:
+            return 0.0
+        legs = 2 if self.replacement is not None else 1
+        return self.fees + legs * half_spread * self.put.quantity * SHARES_PER_CONTRACT
 
 
 @dataclass
@@ -236,6 +256,13 @@ def review_day(
     entry_history_known: bool = True,
 ) -> Review:
     review = Review()
+
+    def record_event(event: Event) -> None:
+        review.events.append(replace(
+            event, spot=bar.close, open_puts=state.open_contracts,
+            assigned_shares=state.assigned_lots * SHARES_PER_CONTRACT,
+        ))
+
     for position in range(len(state.puts) - 1, -1, -1):
         put = state.puts[position]
         days = (put.expiry - bar.day).days
@@ -247,7 +274,7 @@ def review_day(
             else:
                 action = "EXPIRE"
             state.puts.pop(position)
-            review.events.append(Event(bar.day, action, put))
+            record_event(Event(bar.day, action, put))
             continue
 
         mark, delta = put_model(bar.close, put.strike, days, vol.iv, rules.risk_free_rate)
@@ -268,17 +295,17 @@ def review_day(
             continue
 
         shares = put.quantity * SHARES_PER_CONTRACT
-        review.events.append(Event(
+        state.puts[position] = replacement
+        record_event(Event(
             bar.day, "ROLL", put, replacement, bid * shares, (mark + rules.half_spread) * shares,
             fees=COMMISSION_PER_TRADE,
         ))
-        state.puts[position] = replacement
 
     entry, review.entry_status = entry_event(state, bar, index, vol, rules, d1, entry_history_known)
     if entry is not None:
         state.puts.append(entry.put)
         state.last_entry = index
-        review.events.append(entry)
+        record_event(entry)
     state.option_cash += sum(event.cash for event in review.events)
     return review
 
@@ -325,7 +352,10 @@ class Backtest:
     peak_committed: float = 0.0
 
 
-def run_backtest(bars: list[Bar], rules: Rules, start: date | None = None, end: date | None = None) -> Backtest:
+def run_backtest(
+    bars: list[Bar], rules: Rules, start: date | None = None, end: date | None = None, *,
+    realized: list[float] | None = None,
+) -> Backtest:
     if not bars:
         raise ValueError("The CSV contains no daily bars.")
     end = end or bars[-1].day
@@ -337,7 +367,8 @@ def run_backtest(bars: list[Bar], rules: Rules, start: date | None = None, end: 
     result = Backtest()
     d1 = target_d1(rules.target_delta)
     peak_pnl = 0.0
-    for index, (bar, vol) in enumerate(zip(bars, volatility_series(bars, rules))):
+    readings = volatility_series(bars, rules, realized=realized)
+    for index, (bar, vol) in enumerate(zip(bars, readings)):
         if vol is None or not start <= bar.day <= end:
             continue
         result.first_day = result.first_day or bar.day
@@ -358,10 +389,8 @@ def run_backtest(bars: list[Bar], rules: Rules, start: date | None = None, end: 
         running_pnl = result.pnl
         marked_events = []
         for event in reversed(events):
-            marked_events.append(replace(event, spot=bar.close, running_pnl=running_pnl))
-            if event.action in {"SELL", "ROLL"}:
-                legs = 2 if event.replacement is not None else 1
-                running_pnl += event.fees + legs * rules.half_spread * event.put.quantity * SHARES_PER_CONTRACT
+            marked_events.append(replace(event, running_pnl=running_pnl))
+            running_pnl += event.execution_cost(rules.half_spread)
         result.events.extend(reversed(marked_events))
         peak_pnl = max(peak_pnl, result.pnl)
         result.max_drawdown = max(result.max_drawdown, peak_pnl - result.pnl)
@@ -406,7 +435,7 @@ def print_block(title: str, rows: list[tuple[str, str]]) -> None:
     print(border)
 
 
-def print_rules(rules: Rules, args: argparse.Namespace, bars: list[Bar]) -> None:
+def print_rules(rules: Rules, args: argparse.Namespace, bars: list[Bar], fit: dict) -> None:
     window_end = args.end or bars[-1].day
     if args.start is None and rules.lookback_days is not None:
         window = f"{rules.lookback_days} calendar days through {window_end}"
@@ -416,9 +445,19 @@ def print_rules(rules: Rules, args: argparse.Namespace, bars: list[Bar]) -> None
           f"Realized volatility x {rules.iv_multiplier:g} with a 5% floor")
     rolls = (f"Absolute delta > {rules.roll_delta:.2f} with replacement at least "
              f"{rules.roll_dte} DTE and 7 days beyond current expiry" if rules.enable_rolls else "Disabled")
-    print_block("RULES", [
+    sources = [
         ("Ruleset", str(args.ruleset or DEFAULT_RULESET_PATH)),
+        ("Input CSV", str(args.csv)),
         ("CSV date range", f"{bars[0].day} through {bars[-1].day} ({len(bars):,} bars)"),
+    ]
+    if fitted_csv := fit.get("dataset"):
+        sources.append(("Fitted on", str(fitted_csv)))
+        if fit.get("start") and fit.get("end"):
+            sources.append(("Fitted window", f"{fit['start']} through {fit['end']}"))
+        if args.csv.name != fitted_csv:
+            sources.append(("Dataset comparison", "Cross-dataset backtest. The optimizer used a different CSV."))
+    print_block("RULES", [
+        *sources,
         ("Requested window", window),
         ("Entry volatility", f"{rules.rv_days}-bar realized vol at or above percentile {rules.regime_percentile} "
                               f"of {rules.regime_days} prior readings"),
@@ -439,14 +478,17 @@ def print_rules(rules: Rules, args: argparse.Namespace, bars: list[Bar]) -> None
 
 def print_trades(events: list[Event]) -> None:
     print("\nTRADES")
-    columns = ("Date", "Action", "Qty", "Spot", "Expiry", "Strike", "New expiry", "New strike",
+    columns = ("Date", "Action", "Qty", "Position", "Spot", "Expiry", "Strike", "New expiry", "New strike",
                "Sell credit", "Buyback", "Fees", "Net cash", "Running P&L")
     rows = []
     for event in events:
         replacement = event.replacement
         option_trade = event.action in {"SELL", "ROLL"}
+        position = "-"
+        if event.open_puts is not None and event.assigned_shares is not None:
+            position = f"{event.open_puts} puts / {event.assigned_shares:,} sh"
         rows.append((
-            event.day.isoformat(), event.action, str(event.put.quantity),
+            event.day.isoformat(), event.action, str(event.put.quantity), position,
             f"{event.spot:,.2f}" if event.spot is not None else "-", event.put.expiry.isoformat(),
             f"{event.put.strike:.2f}", replacement.expiry.isoformat() if replacement else "-",
             f"{replacement.strike:.2f}" if replacement else "-",
@@ -478,7 +520,7 @@ def print_results(result: Backtest) -> None:
     print()
     print_block("RESULTS", [
         ("Modeled window", f"{result.first_day} through {result.last_day}"),
-        ("Marked P&L", f"{result.pnl:,.2f}"),
+        ("Net marked P&L", f"{result.pnl:,.2f}"),
         ("Max drawdown", f"{result.max_drawdown:,.2f}"),
         ("Gross sell credits", f"{sell_credits:,.2f}"),
         ("Buybacks and fees", f"{buybacks_and_fees:,.2f}"),
@@ -498,17 +540,23 @@ def print_results(result: Backtest) -> None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog="With no date flags, a fitted ruleset replays its saved dates on the fitted CSV.",
+    )
     add_backtest_arguments(parser)
     parser.add_argument("--trades", action="store_true", help="Print the modeled trade and assignment ledger")
     args = parser.parse_args()
     try:
-        rules = load_rules(args.ruleset)
+        rules, fit = load_ruleset(args.ruleset)
+        if args.start is None and args.end is None and args.csv.name == fit.get("dataset"):
+            if isinstance(fit.get("start"), str) and isinstance(fit.get("end"), str):
+                args.start, args.end = date.fromisoformat(fit["start"]), date.fromisoformat(fit["end"])
         bars = read_bars(args.csv)
         result = run_backtest(bars, rules, args.start, args.end)
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
-    print_rules(rules, args, bars)
+    print_rules(rules, args, bars, fit)
     if args.trades:
         print_trades(result.events)
     print_results(result)

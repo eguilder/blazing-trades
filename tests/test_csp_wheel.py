@@ -1,12 +1,16 @@
 import io
+import json
 import math
 import unittest
 from contextlib import redirect_stdout
+from dataclasses import replace
 from datetime import date, datetime, timedelta
+from random import Random
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import csp_wheel_backtest as wheel
+import csp_wheel_monte_carlo as optimizer
 import csp_wheel_spot_check as spot
 
 
@@ -52,6 +56,7 @@ class WheelRulesTests(unittest.TestCase):
         self.assertEqual(roll.replacement.expiry, date(2026, 8, 14))
         self.assertEqual(roll.replacement.quantity, put.quantity)
         self.assertEqual(roll.fees, 0.50)
+        self.assertAlmostEqual(roll.execution_cost(rules.half_spread), 40.50)
         self.assertEqual(state.puts, [roll.replacement])
         self.assertAlmostEqual(state.option_cash, roll.sell_credit - roll.buyback_cost - roll.fees)
 
@@ -65,6 +70,8 @@ class WheelRulesTests(unittest.TestCase):
         )
         self.assertEqual([event.action for event in review.events], ["EXPIRE", "ASSIGN"])
         self.assertEqual([event.fees for event in review.events], [0.0, 0.0])
+        self.assertEqual([event.execution_cost(rules.half_spread) for event in review.events], [0.0, 0.0])
+        self.assertEqual([(event.open_puts, event.assigned_shares) for event in review.events], [(2, 0), (0, 200)])
         self.assertEqual(state.open_contracts, 0)
         self.assertEqual(state.assigned_lots, 2)
         self.assertEqual(state.assigned_cost, 20_000)
@@ -82,6 +89,7 @@ class WheelRulesTests(unittest.TestCase):
         first_sale, roll, second_sale = result.events
         self.assertEqual([event.action for event in result.events], ["SELL", "ROLL", "SELL"])
         self.assertEqual([event.spot for event in result.events], [100, 75, 75])
+        self.assertEqual([(event.open_puts, event.assigned_shares) for event in result.events], [(2, 0), (2, 0), (4, 0)])
         self.assertEqual([event.fees for event in result.events], [0.50, 0.50, 0.50])
         fill_cost = rules.tranche_size * rules.half_spread * wheel.SHARES_PER_CONTRACT + 0.50
         self.assertAlmostEqual(first_sale.running_pnl, -fill_cost)
@@ -107,6 +115,49 @@ class WheelRulesTests(unittest.TestCase):
         self.assertEqual((bounded.first_day, bounded.last_day), (first.day, first.day))
         self.assertEqual((bounded.events[0].day, bounded.events[0].spot), (first.day, first.close))
         self.assertEqual((trailing.first_day, trailing.last_day), (last.day, last.day))
+
+    def test_cli_replays_fit_dates_only_on_the_fitted_csv_without_explicit_dates(self):
+        first = date(2023, 1, 1)
+        bars = [wheel.Bar(first + timedelta(days=index), 100) for index in range(75)]
+        fitted = json.dumps({
+            "schema_version": 1, "strategy": "csp_wheel", "parameters": {"rv_days": 5, "regime_days": 20},
+            "optimization_result": {"dataset": "agq_1d.csv", "start": "2023-02-01", "end": "2023-02-28"},
+        })
+        cases = [
+            (["agq_1d.csv"], "2023-02-01 through 2023-02-28", False),
+            (["slv_1d.csv"], "2023-01-26 through 2023-03-16", True),
+            (["agq_1d.csv", "--start-date", "2023-02-15"], "2023-02-15 through 2023-03-16", False),
+        ]
+        for options, window, cross_dataset in cases:
+            with self.subTest(options=options):
+                output = io.StringIO()
+                with (
+                    patch("sys.argv", ["csp_wheel_backtest.py", *options, "--ruleset", "fitted.json"]),
+                    patch.object(wheel.Path, "read_text", return_value=fitted),
+                    patch.object(wheel, "read_bars", return_value=bars), redirect_stdout(output),
+                ):
+                    self.assertEqual(wheel.main(), 0)
+                report = output.getvalue()
+                modeled = next(line for line in report.splitlines() if "Modeled window" in line)
+                self.assertIn(window, modeled)
+                self.assertEqual("Cross-dataset backtest" in report, cross_dataset)
+
+
+class OptimizerTests(unittest.TestCase):
+    def test_wide_search_uses_available_warmup_and_keeps_execution_assumptions(self):
+        base = wheel.Rules(cash_limit=10_000, half_spread=0.15)
+        warmup_bars = 83
+        bounds = optimizer.search_bounds(base, warmup_bars)
+        rng = Random(1729)
+        candidates = [optimizer.candidate_rules(base, rng, bounds, warmup_bars, None) for _ in range(100)]
+
+        self.assertTrue(any(candidate.roll_dte > 120 for candidate in candidates))
+        self.assertTrue(any(candidate.entry_spacing > 20 for candidate in candidates))
+        self.assertTrue(any(candidate.rv_days != base.rv_days for candidate in candidates))
+        self.assertTrue(any(candidate.regime_days != base.regime_days for candidate in candidates))
+        for candidate in candidates:
+            self.assertLessEqual(candidate.rv_days + candidate.regime_days, warmup_bars)
+            self.assertEqual(replace(candidate, **{name: getattr(base, name) for name in bounds}), base)
 
 
 class SpotCheckTests(unittest.TestCase):

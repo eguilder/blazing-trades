@@ -211,7 +211,7 @@ Add further underlyings by extending the `UNDERLYINGS` dict in `greeks_service.p
 
 **File:** `ibkr_historical.py`
 
-Downloads historical stock candles from IBKR and writes them to CSV. Supply the
+Downloads historical stock or index candles from IBKR and writes them to CSV. Supply the
 ticker, a bar size, and at least one of `lookback` or `--start-date`.
 
 | Argument | What it controls |
@@ -219,6 +219,8 @@ ticker, a bar size, and at least one of `lookback` or `--start-date`.
 | `lookback` | A positive number of years of data, such as `1y` or `1.5y`. Each year is 365 days and the duration rounds up to whole days. Place it between the ticker and bar size. By itself, it counts backward from today. With `--start-date`, it sets the duration starting on that date, up to today. |
 | `bar_size` | The interval per candle. Supported sizes are `1m`, `2m`, `3m`, `5m`, `10m`, `15m`, `20m`, `30m`, `1h`, `2h`, `3h`, `4h`, `6h`, `8h`, and `1d`. |
 | `--start-date YYYY-MM-DD` | The first UTC calendar date to include. Without a lookback, downloads through today. |
+| `--average-close` | Prints the mean daily close, P&L at the final close, and the annualized money-weighted return for buying one unit at every close with zero transaction costs. Requires `1d` bars and skips CSV export. |
+| `--security-type stock` or `--security-type index` | Selects the IBKR contract type. SPX defaults to an index on `CBOE`. For another index, specify `--security-type index`, its `--exchange`, and its `--currency` if it differs from USD. |
 
 TWS or IB Gateway must be running with API access enabled. Delayed data is the
 default, and regular trading hours are used unless `--include-extended-hours`
@@ -227,6 +229,8 @@ Use `--client-id` or `IB_HISTORICAL_CLIENT_ID` to choose another starting ID.
 
 ```powershell
 py -3 .\ibkr_historical.py AGQ 1y 1d --output .\data\agq_1d.csv
+py -3 .\ibkr_historical.py AGQ 1y 1d --average-close
+py -3 .\ibkr_historical.py SPX 3y 1d --average-close
 py -3 .\ibkr_historical.py AGQ 1y 1d --start-date 2023-01-01 --output .\data\agq_2023_1d.csv
 py -3 .\ibkr_historical.py AGQ 1.5y 1d --start-date 2022-07-01 --output .\data\agq_2023_with_warmup_1d.csv
 py -3 .\ibkr_historical.py AGQ 1d --start-date 2024-01-01 --output .\data\agq_since_2024.csv
@@ -656,7 +660,13 @@ check. The text-mode backtester loads the default ruleset automatically; command
 options can override supported defaults for individual runs. Use `--start`
 and `--end` to test a shorter period. If the selected period is shorter than the
 configured volatility warm-up, the backtester uses earlier closes from the same
-CSV and places trades only within the selected dates. The final daily
+CSV and places trades only within the selected dates. The report identifies the
+input CSV, the optimizer's fitted CSV and dates, and any cross-dataset run.
+With the fitted CSV and no date flags, the backtest replays the saved dates.
+Older fitted rulesets that recorded only the dataset replay the full CSV.
+The report uses the fitted cost per trade row for net P&L and the selection
+score. Use `--cost-per-trade` to override it. Rulesets without a recorded cost
+default to zero. The final daily
 bar is reserved for closing positions. The Python and Panopticon OHLC backtests
 do not open stock hedges because the CSVs lack option bid/ask quotes and
 historical excess liquidity. Monte Carlo uses the same Python backtest and
@@ -686,9 +696,13 @@ Panopticon exposes the setting under **Edit strategy rules → Hedge rules**.
 
 Run the optimizer with a daily OHLC CSV, a count of evaluations, and the
 required starting ruleset. It evaluates the supplied parameters as written.
-The search alternates between local adjustments, changes to related settings
-such as entry and volatility, and broad restarts. Timing changes and restarts
-also try different spacing between DTE windows. Use `--align-dte` to require
+The search alternates between local adjustments, changes to related settings,
+mixed mutations across entry, timing, volatility, and management rules, and
+broad restarts. Candidates can try entry targets from 21 to 120 DTE, roll
+thresholds from 3 to 60 DTE, and realized-volatility windows from 7 to 100 bars
+when the CSV has enough data. A longer realized-volatility window can delay the
+first trade while the model warms up. Timing changes also try different spacing
+between DTE windows. Use `--align-dte` to require
 contiguous windows in generated candidates, or `--seed` to try a different
 reproducible search. Explicit risk-roll and risk-reposition thresholds stay
 fixed at the supplied values.
@@ -740,9 +754,12 @@ py -3 .\ibkr_historical.py AGQ 1.5y 1d --start-date 2022-07-01 --output .\data\a
 py -3 .\csp_wheel_backtest.py .\data\agq_2023_with_warmup_1d.csv --start-date 2023-01-01 --end 2023-12-31 --trades
 ```
 
-The **RULES** block shows the input date range and active settings. With `--trades`,
-the ledger shows the underlying close, option and replacement terms, net cash,
-and running marked P&L after each event. Commission is $0.50 per sell or roll,
+The **RULES** block shows the input CSV, date range, and active settings. A fitted
+ruleset also shows the CSV and dates used by the optimizer. Run it on that CSV
+without date flags to replay the saved window. With `--trades`,
+the ledger shows open short puts and assigned shares, the underlying close,
+option and replacement terms, net cash, and running marked P&L after each event.
+Commission is $0.50 per sell or roll,
 regardless of contract quantity. Expirations and assignments are fee-free. The
 **RESULTS** block shows the actual modeled dates, marked P&L, drawdown, cash
 flows, and ending inventory.
@@ -750,8 +767,16 @@ flows, and ending inventory.
 #### Monte Carlo optimizer (`csp_wheel_monte_carlo.py`)
 
 The optimizer uses the same CSV, date flags, and starting ruleset as the backtest.
-It ranks candidates by marked P&L after modeled spreads and fees, minus maximum
-drawdown. It writes `<csv_stem>_csp_best_rules.json` beside the CSV by default.
+It reports gross P&L, modeled costs, net P&L, net drawdown, and distinct trade
+ledgers. It ranks candidates by net marked P&L minus net maximum drawdown.
+It mixes local searches around several distinct trade ledgers with
+broader mutations and randomized restarts. It searches entry spacing up to 60
+trading bars and replacement DTE up to 240 days, as well as volatility windows,
+entry timing, and delta thresholds. The volatility windows are limited by the
+available warmup so every candidate is scored over the same trading dates.
+Use the dates recorded in the output ruleset to replay that exact window.
+
+The optimizer writes `<csv_stem>_csp_best_rules.json` beside the CSV by default.
 Use `--ticker` to set the ruleset title when the CSV filename includes extra
 labels, `--seed` to reproduce a search, or `--output` to choose the save path.
 

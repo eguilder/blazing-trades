@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Download historical OHLCV candles from IBKR and save them as CSV.
+"""Download historical IBKR candles or calculate the average daily close.
 
 TWS or IB Gateway must be running with API access enabled.  Intraday requests
 are split into chunks that fit IBKR's historical-data duration limits.
@@ -18,13 +18,16 @@ from collections import deque
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
+from statistics import fmean
 from typing import Any
 
 asyncio.set_event_loop(asyncio.new_event_loop())
 
-from ib_insync import IB, Stock  # noqa: E402
+from ib_insync import IB, Index, Stock  # noqa: E402
 from ibkr_connection import connect_with_client_id_retry, preferred_client_id
 
+
+INDEX_EXCHANGES = {"SPX": "CBOE"}
 
 BAR_SIZE_BY_MINUTES = {
     1: "1 min",
@@ -73,10 +76,14 @@ def parse_args() -> argparse.Namespace:
             "  Daily AGQ bars for the most recent year\n"
             r"    py -3 .\ibkr_historical.py AGQ 1y 1d --output .\data\agq_1d.csv" "\n"
             "  Daily AGQ bars for 1.5 years starting July 1, 2022\n"
-            r"    py -3 .\ibkr_historical.py AGQ 1.5y 1d --start-date 2022-07-01"
+            r"    py -3 .\ibkr_historical.py AGQ 1.5y 1d --start-date 2022-07-01" "\n"
+            "  Average daily AGQ close for the most recent year\n"
+            r"    py -3 .\ibkr_historical.py AGQ 1y 1d --average-close" "\n"
+            "  Average daily SPX index close for the most recent three years\n"
+            r"    py -3 .\ibkr_historical.py SPX 3y 1d --average-close"
         ),
     )
-    parser.add_argument("ticker", help="Stock ticker, e.g. AAPL")
+    parser.add_argument("ticker", help="Stock or index ticker, e.g. AAPL or SPX")
     parser.add_argument(
         "history", nargs="?", metavar="lookback",
         help="Years of data, e.g. 1y or 1.5y (365 days per year, rounded up to whole days). "
@@ -96,7 +103,9 @@ def parse_args() -> argparse.Namespace:
         "--client-id", type=int, default=preferred_client_id("IB_HISTORICAL_CLIENT_ID"),
         help="First IBKR client ID to try (default: %(default)s)",
     )
-    parser.add_argument("--exchange", default=os.getenv("IB_STOCK_EXCHANGE", "SMART"))
+    parser.add_argument("--security-type", choices=("stock", "index"),
+                        help="Contract type (default: index for SPX, stock otherwise)")
+    parser.add_argument("--exchange", help="Contract exchange (default: CBOE for SPX, SMART for stocks)")
     parser.add_argument("--currency", default=os.getenv("IB_STOCK_CURRENCY", "USD"))
     parser.add_argument(
         "--market-data-type",
@@ -116,7 +125,10 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Include pre-market and after-hours candles (default: regular hours only)",
     )
-    parser.add_argument("--output", type=Path, help="CSV path (default: TICKER_TIMEFRAME.csv)")
+    output = parser.add_mutually_exclusive_group()
+    output.add_argument("--output", type=Path, help="CSV path (default: TICKER_TIMEFRAME.csv)")
+    output.add_argument("--average-close", action="store_true",
+                        help="Print the average daily close and estimated returns from buying one unit per close")
     parser.add_argument(
         "--request-pause",
         type=float,
@@ -141,8 +153,21 @@ def parse_args() -> argparse.Namespace:
         )
     if args.request_pause < 0:
         parser.error("--request-pause cannot be negative")
-    if args.output is None:
-        args.output = Path(f"{args.ticker.upper()}_{args.timeframe_minutes}m.csv")
+    if args.average_close and args.timeframe_minutes != 1440:
+        parser.error("--average-close requires daily bars (1d)")
+    args.ticker = args.ticker.upper()
+    known_index_exchange = INDEX_EXCHANGES.get(args.ticker)
+    if args.security_type is None:
+        args.security_type = "index" if known_index_exchange else "stock"
+    if args.exchange is None:
+        if args.security_type == "index":
+            args.exchange = known_index_exchange
+            if args.exchange is None:
+                parser.error("--exchange is required for this index")
+        else:
+            args.exchange = os.getenv("IB_STOCK_EXCHANGE", "SMART")
+    if args.output is None and not args.average_close:
+        args.output = Path(f"{args.ticker}_{args.timeframe_minutes}m.csv")
     return args
 
 
@@ -292,16 +317,75 @@ def write_csv(path: Path, bars: list[Any]) -> None:
             ])
 
 
+def annualized_purchase_return(purchases: list[tuple[date, float]]) -> float | None:
+    """Find the annual rate that compounds the dated purchases to their ending value."""
+    last_day, last_close = purchases[-1]
+    if purchases[0][0] == last_day:
+        return None
+
+    # The final unit is bought at its ending mark, so its cash flows cancel.
+    earlier = purchases[:-1]
+    if math.fsum(close for _, close in earlier) == len(earlier) * last_close:
+        return 0.0
+    target = math.log(last_close) + math.log(len(earlier))
+    cash_flows = [((last_day - day).days / 365, math.log(close) - target) for day, close in earlier]
+
+    def reaches_ending_value(log_rate: float) -> bool:
+        growth = [log_weight + years * log_rate for years, log_weight in cash_flows]
+        return max(growth) >= 0 or math.fsum(map(math.exp, growth)) >= 1
+
+    lower, upper = -1.0, 1.0
+    while reaches_ending_value(lower):
+        lower *= 2
+    while not reaches_ending_value(upper):
+        upper *= 2
+    for _ in range(64):
+        mid = (lower + upper) / 2
+        if reaches_ending_value(mid):
+            upper = mid
+        else:
+            lower = mid
+    log_rate = (lower + upper) / 2
+    try:
+        return math.expm1(log_rate)
+    except OverflowError:
+        return math.inf
+
+
+def print_average_close(bars: list[Any], symbol: str, units: str) -> None:
+    closes = [bar.close for bar in bars]
+    if not closes or any(not math.isfinite(close) or close <= 0 for close in closes):
+        raise SystemExit("IBKR did not return valid daily closes for the requested period.")
+    purchases = [(date.fromisoformat(bar_timestamp(bar.date)[:10]), bar.close) for bar in bars]
+    last_day, last_close = purchases[-1]
+    pnl = math.fsum(last_close - close for close in closes)
+    annualized = annualized_purchase_return(purchases)
+    print(f"{symbol} average daily close: {fmean(closes):,.4f} {units} ({len(closes):,} bars)")
+    print(f"Estimated total P&L at {last_day}: {pnl:+,.2f} {units} (one unit bought per close)")
+    if annualized is None:
+        annualized_text = "N/A (requires at least two closing dates)"
+    elif math.isinf(annualized):
+        annualized_text = "Outside numeric range"
+    else:
+        annualized_text = f"{annualized:+,.2%}"
+    print(f"Annualized return (money-weighted): {annualized_text}")
+
+
 def main() -> int:
     args = parse_args()
-    contract = Stock(args.ticker.upper(), args.exchange, args.currency)
+    contract_type = Index if args.security_type == "index" else Stock
+    contract = contract_type(args.ticker, args.exchange, args.currency)
     ib = IB()
     print(f"Connecting to IBKR at {args.host}:{args.port} with client ID {args.client_id}...")
     client_id = connect_with_client_id_retry(ib, args.host, args.port, args.client_id, timeout=10)
     print(f"Connected to IBKR with client ID {client_id}.")
     ib.reqMarketDataType(args.market_data_type)
     try:
-        ib.qualifyContracts(contract)
+        qualified = ib.qualifyContracts(contract)
+        if not qualified:
+            raise SystemExit(f"IBKR could not resolve {args.ticker} as a {args.security_type} "
+                             f"on {args.exchange} in {args.currency}. Check the ticker, contract type, exchange, and currency.")
+        contract = qualified[0]
         bars = fetch_bars(
             ib,
             contract,
@@ -312,8 +396,12 @@ def main() -> int:
             use_rth=not args.include_extended_hours,
             start_date=args.start_date,
         )
-        write_csv(args.output, bars)
-        print(f"Wrote {len(bars):,} candles to {args.output}")
+        if args.average_close:
+            units = "index points" if args.security_type == "index" else contract.currency
+            print_average_close(bars, contract.symbol, units)
+        else:
+            write_csv(args.output, bars)
+            print(f"Wrote {len(bars):,} candles to {args.output}")
     finally:
         ib.disconnect()
     return 0
