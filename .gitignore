@@ -13,6 +13,7 @@
 # Keep generated and customized rulesets local.
 /data/**/*.json
 !/data/short_strangle_rules.json
+!/data/csp_wheel_rules.json
 
 # session/agent artifacts
 .continue/

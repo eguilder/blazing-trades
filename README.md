@@ -1,6 +1,6 @@
 # Blazing Trades
 
-A collection of tools for downloading IBKR market data, inspecting option positions, researching short strangles and monthly expirations, and reporting realized P&L.
+A collection of tools for downloading IBKR market data, inspecting option positions, researching short strangles, cash-secured puts, and monthly expirations, and reporting realized P&L.
 
 ---
 
@@ -21,9 +21,15 @@ A collection of tools for downloading IBKR market data, inspecting option positi
 ├── short_strangle_rules.py              # Load shared rules and classify positions
 ├── short_strangle_backtest.py           # Run the daily OHLC backtest in the terminal
 ├── short_strangle_monte_carlo.py        # Search for cost-aware backtest rulesets
+├── csp_wheel_backtest.py                # Model cash-secured puts and assignments from daily bars
+├── csp_wheel_monte_carlo.py             # Fit a CSP ruleset to historical data
+├── csp_wheel_spot_check.py              # Review current CSP positions through IBKR
 ├── pl_report.py                         # Report realized P&L from broker CSV exports
 ├── data/
-│   └── short_strangle_rules.json        # Default strategy rules
+│   ├── short_strangle_rules.json        # Default short-strangle rules
+│   └── csp_wheel_rules.json             # Default CSP rules
+├── pine/
+│   └── agq_csp_simulator.pine           # TradingView source for the CSP strategy rules
 ├── tests/
 │   ├── test_premium_calculation.py      # Premium signs, intrinsic value, and scaling
 │   ├── test_short_strangle_backtest.py  # Pricing, strike selection, and reporting
@@ -65,11 +71,12 @@ next ID automatically. The configured ID is the starting point.
 | `short_strangle_watchlist.py` | 781 | `IB_WATCHLIST_CLIENT_ID` |
 | `ibkr_historical.py` | 782 | `IB_HISTORICAL_CLIENT_ID` |
 | `short_strangle_service.py` | 783 | `IB_STRANGLE_SERVICE_CLIENT_ID` |
+| `csp_wheel_spot_check.py` | 784 | `IB_CSP_WHEEL_CLIENT_ID` |
 
 The browser charts use Plotly from a CDN. Panopticon’s Backtest tab loads files
 from `data/` or through its file pickers. Download ticker history with `ibkr_historical.py` and keep
-strategy rulesets under `data/`. Git tracks the default ruleset and ignores local
-ruleset JSON files saved there.
+strategy rulesets under `data/`. Git tracks the two default rulesets and ignores
+locally generated ruleset JSON files saved there.
 
 ---
 
@@ -202,11 +209,14 @@ Add further underlyings by extending the `UNDERLYINGS` dict in `greeks_service.p
 
 **File:** `ibkr_historical.py`
 
-Downloads historical stock candles from IBKR and writes them to CSV. The
-positional arguments are the ticker, history lookback, and candle timeframe.
-Use `y` for years in the history argument, and `m`, `h`, or `d` suffixes for
-minutes, hours, or days in the timeframe argument. Supported values
-include `1m`, `5m`, `15m`, `30m`, `1h`, `2h`, `4h`, `8h`, and `1d`.
+Downloads historical stock candles from IBKR and writes them to CSV. Supply the
+ticker, a bar size, and at least one of `lookback` or `--start-date`.
+
+| Argument | What it controls |
+|---|---|
+| `lookback` | A positive number of years of data, such as `1y` or `1.5y`. Each year is 365 days and the duration rounds up to whole days. Place it between the ticker and bar size. By itself, it counts backward from today. With `--start-date`, it sets the duration starting on that date, up to today. |
+| `bar_size` | The interval per candle. Supported sizes are `1m`, `2m`, `3m`, `5m`, `10m`, `15m`, `20m`, `30m`, `1h`, `2h`, `3h`, `4h`, `6h`, `8h`, and `1d`. |
+| `--start-date YYYY-MM-DD` | The first UTC calendar date to include. Without a lookback, downloads through today. |
 
 TWS or IB Gateway must be running with API access enabled. Delayed data is the
 default, and regular trading hours are used unless `--include-extended-hours`
@@ -214,7 +224,10 @@ is supplied. The historical downloader starts at client ID `782` by default.
 Use `--client-id` or `IB_HISTORICAL_CLIENT_ID` to choose another starting ID.
 
 ```powershell
-py -3 .\ibkr_historical.py MPWR 1y 1d --output .\data\mpwr_1d.csv
+py -3 .\ibkr_historical.py AGQ 1y 1d --output .\data\agq_1d.csv
+py -3 .\ibkr_historical.py AGQ 1y 1d --start-date 2023-01-01 --output .\data\agq_2023_1d.csv
+py -3 .\ibkr_historical.py AGQ 1.5y 1d --start-date 2022-07-01 --output .\data\agq_2023_with_warmup_1d.csv
+py -3 .\ibkr_historical.py AGQ 1d --start-date 2024-01-01 --output .\data\agq_since_2024.csv
 py -3 .\ibkr_historical.py AAPL 2y 5m --output .\data\aapl_5m.csv
 py -3 .\ibkr_historical.py MSFT 1y 1h --market-data-type 1 --include-extended-hours
 ```
@@ -692,6 +705,70 @@ saves a loadable `<csv_stem>_best_rules.json` beside the CSV.
 If that would overwrite the input ruleset, it saves
 `<csv_stem>_refined_rules.json` instead. Results measure fit on the supplied
 sample and use estimated fills.
+
+### Cash-secured put wheel
+
+The CSP scripts follow the put and assignment rules in
+[`pine/agq_csp_simulator.pine`](pine/agq_csp_simulator.pine). They open tranches
+when realized volatility reaches its entry threshold and apply trading-bar
+spacing, a combined contract cap, and an optional cash cap. A short put can roll
+above the configured delta threshold if its replacement meets the price, delta,
+and collateral checks. Assigned shares stay in inventory and count toward the
+cap for future put entries. The strategy covers the short-put and share-holding
+stages of the wheel.
+
+All three scripts load [`data/csp_wheel_rules.json`](data/csp_wheel_rules.json)
+by default. Use `--ruleset PATH` to load a customized or fitted ruleset.
+
+#### Daily-bar backtest (`csp_wheel_backtest.py`)
+
+The backtest reads a daily OHLC CSV. With the default ruleset it uses the full
+CSV date range, subject to volatility warmup. Use `--start-date` (also `--start`)
+and `--end` to set inclusive trade dates. Earlier bars warm up the volatility
+model, and the portfolio starts empty for the selected trading window. The
+default model needs 83 earlier daily closes to evaluate the first selected bar.
+Set `lookback_days` to `183` in a ruleset to use the Pine simulator's trailing
+window when you omit `--start-date`.
+
+Download daily AGQ bars starting in July 2022 to backtest calendar year 2023
+with enough earlier bars for warmup.
+
+```powershell
+py -3 .\ibkr_historical.py AGQ 1.5y 1d --start-date 2022-07-01 --output .\data\agq_2023_with_warmup_1d.csv
+py -3 .\csp_wheel_backtest.py .\data\agq_2023_with_warmup_1d.csv --start-date 2023-01-01 --end 2023-12-31 --trades
+```
+
+The **RULES** block shows the input date range and active settings. With `--trades`,
+the ledger shows the underlying close, option and replacement terms, net cash,
+and running marked P&L after each event. The **RESULTS** block shows the actual
+modeled dates, marked P&L, drawdown, cash flows, and ending inventory.
+
+#### Monte Carlo optimizer (`csp_wheel_monte_carlo.py`)
+
+The optimizer uses the same CSV, date flags, and starting ruleset as the backtest.
+It ranks candidates by marked P&L after modeled spreads and fees, minus maximum
+drawdown. It writes `<csv_stem>_csp_best_rules.json` beside the CSV by default.
+Use `--ticker` to set the ruleset title when the CSV filename includes extra
+labels, `--seed` to reproduce a search, or `--output` to choose the save path.
+
+```powershell
+py -3 .\csp_wheel_monte_carlo.py .\data\agq_2023_with_warmup_1d.csv 100 --ticker AGQ --start-date 2023-01-01 --end 2023-12-31
+```
+
+#### IBKR spot check (`csp_wheel_spot_check.py`)
+
+The spot check uses the latest completed US daily close from IBKR and currently
+held short puts and shares for the selected ticker. It treats 100-share lots as
+assigned inventory and uses the broker average share cost. Supply `--last-entry`
+with the date of your latest new put sale to check entry spacing for an existing
+portfolio. Use `--account` when multiple IBKR accounts are connected. The spot
+check runs read-only. It uses the Pine strike grid and calendar Fridays, which
+can differ from listed strikes and exchange holiday expiries. Premiums and deltas
+come from the model.
+
+```powershell
+py -3 .\csp_wheel_spot_check.py AGQ --ruleset .\data\agq_2023_with_warmup_1d_csp_best_rules.json
+```
 
 ## Section 3 — Realized P&L Report
 

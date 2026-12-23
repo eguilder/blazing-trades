@@ -1,0 +1,251 @@
+//@version=6
+indicator("AGQ cash-secured put simulator", overlay = false, precision = 2)
+
+const int DAY_MS = 86400000
+const int SHARES_PER_CONTRACT = 100
+
+lookbackDays = input.int(183, "Test window in calendar days", minval = 30)
+useFixedDates = input.bool(false, "Use fixed start and end dates")
+fixedStart = input.time(timestamp("23 Jun 2026 12:00 -0400"), "Fixed start date")
+fixedEnd = input.time(timestamp("22 Dec 2026 12:00 -0500"), "Fixed end date")
+rvDays = input.int(20, "Realized volatility lookback", minval = 5)
+regimeDays = input.int(63, "Volatility percentile lookback", minval = 20)
+regimePercentile = input.int(75, "High volatility percentile", minval = 1, maxval = 99)
+useFixedIv = input.bool(false, "Use fixed implied volatility")
+fixedIv = input.float(85.0, "Fixed IV (%)", minval = 1.0)
+ivMultiplier = input.float(1.0, "IV proxy / realized volatility", minval = 0.1, step = 0.05)
+riskFreeRate = input.float(4.0, "Pricing rate (%)", step = 0.25) / 100.0
+strikeStep = input.float(0.5, "Modeled strike increment ($)", minval = 0.01)
+targetDelta = input.float(0.35, "Target absolute put delta", minval = 0.05, maxval = 0.90, step = 0.01)
+rollDelta = input.float(0.40, "Roll above absolute put delta", minval = 0.06, maxval = 0.99, step = 0.01)
+entryDte = input.int(30, "Target entry DTE (20–40)", minval = 20, maxval = 40)
+rollDte = input.int(49, "Minimum replacement DTE", minval = 21, maxval = 120)
+trancheSize = input.int(2, "Contracts per entry", minval = 1, maxval = 20)
+entrySpacing = input.int(5, "Trading bars between entries", minval = 1)
+contractLimit = input.int(20, "Combined short puts and assigned lots cap", minval = 1, maxval = 20)
+cashLimit = input.float(0, "Cash committed limit ($, 0 disables)", minval = 0, step = 1000)
+halfSpread = input.float(0.10, "Modeled half-spread per share ($)", minval = 0, step = 0.01)
+fee = input.float(0.65, "Commission per contract per leg ($)", minval = 0, step = 0.05)
+enableRolls = input.bool(true, "Enable delta-triggered rolls")
+
+if not timeframe.isdaily or timeframe.multiplier != 1
+    runtime.error("Use a standard 1D chart.")
+if targetDelta >= rollDelta
+    runtime.error("Target absolute delta must be below the roll threshold.")
+
+// Standard normal CDF approximation.
+normalCdf(float x) =>
+    float z = math.abs(x)
+    float p = 1.0 / (1.0 + 0.2316419 * z)
+    float polynomial = p * (0.319381530 + p * (-0.356563782 + p * (1.781477937 + p * (-1.821255978 + p * 1.330274429))))
+    float upper = 0.3989422804014327 * math.exp(-0.5 * z * z) * polynomial
+    x < 0 ? upper : 1.0 - upper
+
+inverseCdf(float probability) =>
+    float lowerBound = -8.0
+    float upperBound = 8.0
+    for iteration = 0 to 29
+        float mid = (lowerBound + upperBound) / 2.0
+        if normalCdf(mid) < probability
+            lowerBound := mid
+        else
+            upperBound := mid
+    (lowerBound + upperBound) / 2.0
+
+putModel(float spot, float strike, float days, float iv) =>
+    float years = days / 365.0
+    float volTime = iv * math.sqrt(years)
+    float d1 = (math.log(spot / strike) + (riskFreeRate + 0.5 * iv * iv) * years) / volTime
+    float absoluteDelta = normalCdf(-d1)
+    float europeanValue = strike * math.exp(-riskFreeRate * years) * normalCdf(volTime - d1) - spot * absoluteDelta
+    [math.max(math.max(0.0, strike - spot), europeanValue), absoluteDelta]
+
+var float targetD1 = inverseCdf(1.0 - targetDelta)
+
+chooseStrike(float spot, int days, float iv) =>
+    float years = days / 365.0
+    float rawStrike = spot * math.exp((riskFreeRate + 0.5 * iv * iv) * years - targetD1 * iv * math.sqrt(years))
+    float lower = math.floor(rawStrike / strikeStep) * strikeStep
+    float upper = lower + strikeStep
+    [lowerPrice, lowerDelta] = putModel(spot, math.max(strikeStep, lower), days, iv)
+    [upperPrice, upperDelta] = putModel(spot, upper, days, iv)
+    bool useUpper = upperDelta <= rollDelta and (lower < strikeStep or math.abs(upperDelta - targetDelta) < math.abs(lowerDelta - targetDelta))
+    if useUpper
+        [upper, upperPrice, upperDelta]
+    else
+        [math.max(strikeStep, lower), lowerPrice, lowerDelta]
+
+nextFriday(int minDays, int daysToFriday) =>
+    minDays + (daysToFriday - minDays % 7 + 7) % 7
+
+exchangeDate(int dateTime) =>
+    timestamp("UTC", year(dateTime, syminfo.timezone), month(dateTime, syminfo.timezone), dayofmonth(dateTime, syminfo.timezone), 12, 0)
+
+type Tranche
+    int quantity
+    float strike
+    int expiry
+
+var array<Tranche> positions = array.new<Tranche>()
+var int lastEntry = na
+var int openContracts = 0
+var int assignedLots = 0
+var int peakOpen = 0
+var int contractsOpened = 0
+var int contractsRolled = 0
+var int contractsExpired = 0
+var float sellCredits = 0.0
+var float buybackCosts = 0.0
+var float rollCash = 0.0
+var float feesPaid = 0.0
+var float assignedCost = 0.0
+var float collateral = 0.0
+var float peakCommitted = 0.0
+var float liability = 0.0
+var float maxOpenDelta = na
+var float pnl = 0.0
+var float peakPnl = 0.0
+var float maxDrawdown = 0.0
+var float endingSpot = na
+
+logReturn = math.log(close / close[1])
+realizedVol = ta.stdev(logReturn, rvDays) * math.sqrt(252)
+regimeThreshold = ta.percentile_nearest_rank(realizedVol[1], regimeDays, regimePercentile)
+highVol = realizedVol >= regimeThreshold
+iv = useFixedIv ? fixedIv / 100.0 : math.max(0.05, realizedVol * ivMultiplier)
+// Use a date at noon UTC to preserve whole calendar DTE across DST.
+barDate = exchangeDate(time)
+startDate = useFixedDates ? exchangeDate(fixedStart) : exchangeDate(last_bar_time) - (lookbackDays - 1) * DAY_MS
+endDate = useFixedDates ? exchangeDate(fixedEnd) : exchangeDate(last_bar_time)
+if startDate > endDate
+    runtime.error("The start date must be on or before the end date.")
+inWindow = barDate >= startDate and barDate <= endDate
+daysToFriday = (dayofweek.friday - dayofweek + 7) % 7
+int addedToday = 0
+int rolledToday = 0
+int assignedToday = 0
+
+if inWindow and barstate.isconfirmed and not na(regimeThreshold)
+    endingSpot := close
+    // Process existing tranches first. At expiry, settle against the chart close.
+    int index = array.size(positions) - 1
+    while index >= 0
+        Tranche leg = array.get(positions, index)
+        int days = int((leg.expiry - barDate) / DAY_MS)
+        int quantity = leg.quantity
+        float oldCollateral = leg.strike * SHARES_PER_CONTRACT * quantity
+        if days <= 0
+            if close < leg.strike
+                assignedLots += quantity
+                assignedToday += quantity
+                assignedCost += oldCollateral
+            else
+                contractsExpired += quantity
+            collateral -= oldCollateral
+            openContracts -= quantity
+            array.remove(positions, index)
+        else
+            [mark, absoluteDelta] = putModel(close, leg.strike, days, iv)
+            if enableRolls and absoluteDelta > rollDelta
+                int replacementDays = nextFriday(math.max(rollDte, days + 7), daysToFriday)
+                [newStrike, newMark, newDelta] = chooseStrike(close, replacementDays, iv)
+                float newCollateral = newStrike * SHARES_PER_CONTRACT * quantity
+                bool withinCashLimit = cashLimit == 0 or assignedCost + collateral - oldCollateral + newCollateral <= cashLimit
+                float replacementBid = newMark - halfSpread
+                if newDelta <= rollDelta and replacementBid > 0 and withinCashLimit
+                    float closeCost = (mark + halfSpread) * SHARES_PER_CONTRACT * quantity
+                    float replacementCredit = replacementBid * SHARES_PER_CONTRACT * quantity
+                    float rollFees = 2.0 * fee * quantity
+                    buybackCosts += closeCost
+                    sellCredits += replacementCredit
+                    feesPaid += rollFees
+                    rollCash += replacementCredit - closeCost - rollFees
+                    collateral += newCollateral - oldCollateral
+                    leg.strike := newStrike
+                    leg.expiry := barDate + replacementDays * DAY_MS
+                    contractsRolled += quantity
+                    rolledToday += quantity
+        index -= 1
+
+    bool spacingMet = na(lastEntry) or bar_index - lastEntry >= entrySpacing
+    if highVol and spacingMet and openContracts + assignedLots < contractLimit
+        int entryDays = nextFriday(math.max(20, entryDte - 3), daysToFriday)
+        if entryDays > 40
+            entryDays -= 7
+        [strike, mark, absoluteDelta] = chooseStrike(close, entryDays, iv)
+        float collateralPerContract = strike * SHARES_PER_CONTRACT
+        int quantity = math.min(trancheSize, contractLimit - openContracts - assignedLots)
+        if cashLimit > 0
+            quantity := math.min(quantity, int(math.floor((cashLimit - assignedCost - collateral) / collateralPerContract)))
+        float entryBid = mark - halfSpread
+        if quantity > 0 and absoluteDelta <= rollDelta and entryBid > 0
+            array.push(positions, Tranche.new(quantity, strike, barDate + entryDays * DAY_MS))
+            collateral += collateralPerContract * quantity
+            openContracts += quantity
+            contractsOpened += quantity
+            sellCredits += entryBid * SHARES_PER_CONTRACT * quantity
+            feesPaid += fee * quantity
+            lastEntry := bar_index
+            addedToday := quantity
+
+    liability := 0.0
+    maxOpenDelta := na
+    for leg in positions
+        int days = int((leg.expiry - barDate) / DAY_MS)
+        [mark, absoluteDelta] = putModel(close, leg.strike, days, iv)
+        liability += mark * SHARES_PER_CONTRACT * leg.quantity
+        maxOpenDelta := na(maxOpenDelta) ? absoluteDelta : math.max(maxOpenDelta, absoluteDelta)
+    peakOpen := math.max(peakOpen, openContracts)
+    peakCommitted := math.max(peakCommitted, assignedCost + collateral)
+    pnl := sellCredits - buybackCosts - feesPaid - liability + assignedLots * SHARES_PER_CONTRACT * close - assignedCost
+    peakPnl := math.max(peakPnl, pnl)
+    maxDrawdown := math.max(maxDrawdown, peakPnl - pnl)
+
+plot(inWindow ? pnl : na, "Marked P&L ($)", color = color.aqua, linewidth = 2)
+plot(inWindow ? sellCredits - buybackCosts - feesPaid : na, "Net option cash ($)", color = color.orange)
+plot(inWindow ? openContracts : na, "Open puts", display = display.data_window)
+plot(inWindow ? assignedLots * SHARES_PER_CONTRACT : na, "Assigned shares", display = display.data_window)
+plot(inWindow ? maxOpenDelta : na, "Largest open absolute delta", display = display.data_window)
+plot(inWindow ? realizedVol * 100 : na, "Realized volatility (%)", display = display.data_window)
+plot(inWindow ? regimeThreshold * 100 : na, "High volatility cutoff (%)", display = display.data_window)
+plot(inWindow ? iv * 100 : na, "Modeled IV (%)", display = display.data_window)
+plot(contractsOpened, "New contracts sold", display = display.data_window)
+plot(contractsRolled, "Contracts rolled", display = display.data_window)
+plot(contractsExpired, "Contracts expired worthless", display = display.data_window)
+plot(peakOpen, "Peak open puts", display = display.data_window)
+plot(peakCommitted, "Peak cash committed", display = display.data_window)
+plot(maxDrawdown, "Max drawdown", display = display.data_window)
+plot(sellCredits, "Gross sell credits", display = display.data_window)
+plot(buybackCosts, "Buyback costs", display = display.data_window)
+plot(feesPaid, "Fees", display = display.data_window)
+plot(liability, "Open put liability", display = display.data_window)
+plot(endingSpot, "Last modeled close", display = display.data_window)
+plotshape(addedToday > 0, "New tranche", shape.circle, location.bottom, color.teal, size = size.tiny)
+plotshape(rolledToday > 0, "Roll", shape.diamond, location.bottom, color.orange, size = size.tiny)
+plotshape(assignedToday > 0, "Assignment", shape.triangleup, location.bottom, color.fuchsia, size = size.tiny)
+plot(rollCash, "Net cash from rolls", display = display.data_window)
+
+showRow(table panel, int row, string labelText, string valueText) =>
+    table.cell(panel, 0, row, labelText, text_color = color.white)
+    table.cell(panel, 1, row, valueText, text_color = color.white)
+
+dollars(float value) =>
+    "$" + str.tostring(value, "#,##0.00")
+
+var table report = table.new(position.top_right, 2, 15, bgcolor = color.new(color.black, 15))
+if barstate.islast
+    showRow(report, 0, "P&L at model marks", dollars(pnl))
+    showRow(report, 1, "Max drawdown", dollars(maxDrawdown))
+    showRow(report, 2, "Gross sell credits", dollars(sellCredits))
+    showRow(report, 3, "Buybacks and fees", dollars(buybackCosts + feesPaid))
+    showRow(report, 4, "Net option cash", dollars(sellCredits - buybackCosts - feesPaid))
+    showRow(report, 5, "Open puts / peak", str.tostring(openContracts) + " / " + str.tostring(peakOpen))
+    showRow(report, 6, "Open put liability", dollars(liability))
+    showRow(report, 7, "Largest open absolute delta", str.tostring(maxOpenDelta, "0.00"))
+    showRow(report, 8, "Assigned shares", str.tostring(assignedLots * SHARES_PER_CONTRACT))
+    showRow(report, 9, "New contracts sold", str.tostring(contractsOpened))
+    showRow(report, 10, "Contracts rolled", str.tostring(contractsRolled))
+    showRow(report, 11, "Expired worthless", str.tostring(contractsExpired))
+    showRow(report, 12, "Peak cash committed", dollars(peakCommitted))
+    showRow(report, 13, "Last modeled close", dollars(endingSpot))
+    showRow(report, 14, "Net cash from rolls", dollars(rollCash))

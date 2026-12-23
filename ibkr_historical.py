@@ -10,11 +10,13 @@ from __future__ import annotations
 import argparse
 import asyncio
 import csv
+import math
 import os
 import re
 import time
 from collections import deque
 from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -64,14 +66,29 @@ CHUNK_DAYS_BY_MINUTES = {
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Download historical IBKR OHLCV candles to a CSV file.",
-        epilog=r"Example: py -3 .\ibkr_historical.py MPWR 1y 1d --output .\data\mpwr_1d.csv",
+        description="Download historical IBKR OHLCV candles for a lookback, a start date, or both.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Examples\n"
+            "  Daily AGQ bars for the most recent year\n"
+            r"    py -3 .\ibkr_historical.py AGQ 1y 1d --output .\data\agq_1d.csv" "\n"
+            "  Daily AGQ bars for 1.5 years starting July 1, 2022\n"
+            r"    py -3 .\ibkr_historical.py AGQ 1.5y 1d --start-date 2022-07-01"
+        ),
     )
     parser.add_argument("ticker", help="Stock ticker, e.g. AAPL")
-    parser.add_argument("history", help="Lookback period, e.g. 2y")
     parser.add_argument(
-        "timeframe",
-        help="Candle size with unit, e.g. 5m, 2h, or 1d",
+        "history", nargs="?", metavar="lookback",
+        help="Years of data, e.g. 1y or 1.5y (365 days per year, rounded up to whole days). "
+             "Ends today unless anchored with --start-date.",
+    )
+    parser.add_argument(
+        "timeframe", metavar="bar_size",
+        help="Bar size in minutes (m), hours (h), or days (d), e.g. 5m, 2h, or 1d",
+    )
+    parser.add_argument(
+        "--start-date", type=parse_start_date, metavar="YYYY-MM-DD",
+        help="Inclusive UTC start date. Downloads through today if no lookback is given.",
     )
     parser.add_argument("--host", default=os.getenv("IB_HOST", "127.0.0.1"))
     parser.add_argument("--port", type=int, default=int(os.getenv("IB_PORT", "7496")))
@@ -106,12 +123,13 @@ def parse_args() -> argparse.Namespace:
         default=0.25,
         help="Seconds between requests (default: 0.25)",
     )
-    args = parser.parse_args()
+    args = parser.parse_intermixed_args()
+    if args.history is None and args.start_date is None:
+        parser.error("specify a lookback, --start-date, or both")
+    if args.start_date is not None and args.start_date > datetime.now(timezone.utc).date():
+        parser.error("--start-date cannot be in the future")
     try:
-        args.years = parse_history(args.history)
-    except argparse.ArgumentTypeError as exc:
-        parser.error(str(exc))
-    try:
+        args.years = parse_history(args.history) if args.history is not None else None
         args.timeframe_minutes = parse_timeframe(args.timeframe)
     except argparse.ArgumentTypeError as exc:
         parser.error(str(exc))
@@ -137,11 +155,22 @@ def parse_timeframe(value: str) -> int:
     return amount * multiplier
 
 
-def parse_history(value: str) -> int:
-    match = re.fullmatch(r"(\d+)y", value.strip().lower())
-    if not match or int(match.group(1)) < 1:
-        raise argparse.ArgumentTypeError("history must look like 1y, 2y, etc.")
-    return int(match.group(1))
+def parse_history(value: str) -> Decimal:
+    match = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)y", value.strip().lower())
+    years = Decimal(match[1]) if match else Decimal(0)
+    if years <= 0:
+        raise argparse.ArgumentTypeError("history must be a positive number of years, e.g. 1y or 1.5y")
+    return years
+
+
+def parse_start_date(value: str) -> date:
+    try:
+        start_date = date.fromisoformat(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("start date must be a valid YYYY-MM-DD date") from exc
+    if start_date.isoformat() != value:
+        raise argparse.ArgumentTypeError("start date must use YYYY-MM-DD format")
+    return start_date
 
 
 def format_end_datetime(value: datetime) -> str:
@@ -168,17 +197,28 @@ def wait_for_pacing(request_times: deque[float]) -> None:
 def fetch_bars(
     ib: IB,
     contract: Any,
-    years: int,
+    years: int | Decimal | None,
     timeframe_minutes: int,
     pause: float,
     what_to_show: str = "TRADES",
     use_rth: bool = True,
+    *,
+    start_date: date | None = None,
 ) -> list[Any]:
     bar_size = BAR_SIZE_BY_MINUTES[timeframe_minutes]
     chunk_days = CHUNK_DAYS_BY_MINUTES[timeframe_minutes]
-    start = datetime.now(timezone.utc) - timedelta(days=365 * years)
     end = datetime.now(timezone.utc)
-    requested_end_day = end.date()
+    end_day = end.date()
+    lookback = timedelta(days=math.ceil(365 * years)) if years is not None else None
+    if start_date is not None:
+        start = datetime.combine(start_date, datetime.min.time(), timezone.utc)
+        if lookback is not None and lookback <= end - start:
+            end = start + lookback
+            end_day = end.date() - timedelta(days=1)
+    elif lookback is not None:
+        start = end - lookback
+    else:
+        raise ValueError("A history lookback or start date is required.")
     request_times: deque[float] = deque()
     bars_by_timestamp: dict[str, Any] = {}
 
@@ -222,7 +262,6 @@ def fetch_bars(
     # reaching well beyond one calendar year.  Trim the accumulated response
     # to the exact requested calendar window before writing the CSV.
     start_day = start.date()
-    end_day = requested_end_day
     filtered = []
     for key in sorted(bars_by_timestamp):
         timestamp = key[:10]
@@ -271,6 +310,7 @@ def main() -> int:
             args.request_pause,
             what_to_show=args.what_to_show,
             use_rth=not args.include_extended_hours,
+            start_date=args.start_date,
         )
         write_csv(args.output, bars)
         print(f"Wrote {len(bars):,} candles to {args.output}")
