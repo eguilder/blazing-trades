@@ -20,7 +20,6 @@
     "contract_limit": 20,
     "cash_limit": 0.0,
     "half_spread": 0.10,
-    "fee": 0.65,
     "enable_rolls": true
   }
 }

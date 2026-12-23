@@ -742,8 +742,10 @@ py -3 .\csp_wheel_backtest.py .\data\agq_2023_with_warmup_1d.csv --start-date 20
 
 The **RULES** block shows the input date range and active settings. With `--trades`,
 the ledger shows the underlying close, option and replacement terms, net cash,
-and running marked P&L after each event. The **RESULTS** block shows the actual
-modeled dates, marked P&L, drawdown, cash flows, and ending inventory.
+and running marked P&L after each event. Commission is $0.50 per sell or roll,
+regardless of contract quantity. Expirations and assignments are fee-free. The
+**RESULTS** block shows the actual modeled dates, marked P&L, drawdown, cash
+flows, and ending inventory.
 
 #### Monte Carlo optimizer (`csp_wheel_monte_carlo.py`)
 

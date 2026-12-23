@@ -14,6 +14,7 @@ from statistics import pstdev
 
 
 SHARES_PER_CONTRACT = 100
+COMMISSION_PER_TRADE = 0.50
 DEFAULT_RULESET_PATH = Path(__file__).resolve().parent / "data" / "csp_wheel_rules.json"
 
 
@@ -36,7 +37,6 @@ class Rules:
     contract_limit: int = 20
     cash_limit: float = 0.0
     half_spread: float = 0.10
-    fee: float = 0.65
     enable_rolls: bool = True
 
     def __post_init__(self):
@@ -54,7 +54,7 @@ class Rules:
             ("iv_multiplier", 0.1, math.inf), ("risk_free_rate", -math.inf, math.inf),
             ("strike_step", 0.01, math.inf), ("target_delta", 0.05, 0.90),
             ("roll_delta", 0.06, 0.99), ("cash_limit", 0.0, math.inf),
-            ("half_spread", 0.0, math.inf), ("fee", 0.0, math.inf),
+            ("half_spread", 0.0, math.inf),
             ("fixed_iv", 0.01, math.inf),
         ):
             value = getattr(self, name)
@@ -76,6 +76,8 @@ def load_rules(path: Path | None = None) -> Rules:
     parameters = ruleset.get("parameters")
     if not isinstance(parameters, dict):
         raise ValueError(f"Missing CSP wheel parameters: {path}")
+    # Older rulesets recorded per-contract fees before commission became fixed.
+    parameters.pop("fee", None)
     try:
         return Rules(**parameters)
     except TypeError as exc:
@@ -268,7 +270,7 @@ def review_day(
         shares = put.quantity * SHARES_PER_CONTRACT
         review.events.append(Event(
             bar.day, "ROLL", put, replacement, bid * shares, (mark + rules.half_spread) * shares,
-            2 * rules.fee * put.quantity,
+            fees=COMMISSION_PER_TRADE,
         ))
         state.puts[position] = replacement
 
@@ -306,7 +308,7 @@ def entry_event(
         return None, "put exceeds roll delta or has no positive modeled bid"
     put = Put(quantity, strike, bar.day + timedelta(days=days))
     return Event(bar.day, "SELL", put, sell_credit=bid * quantity * SHARES_PER_CONTRACT,
-                 fees=rules.fee * quantity), "entry signal"
+                 fees=COMMISSION_PER_TRADE), "entry signal"
 
 
 @dataclass
@@ -431,7 +433,7 @@ def print_rules(rules: Rules, args: argparse.Namespace, bars: list[Bar]) -> None
         ("Cash cap", f"{rules.cash_limit:,.2f}" if rules.cash_limit else "Disabled"),
         ("Assignment", f"In-the-money puts settle into {SHARES_PER_CONTRACT} shares per contract"),
         ("Pricing rate", f"{rules.risk_free_rate:.2%}"),
-        ("Modeled fill costs", f"{rules.half_spread:.2f} half-spread per share and {rules.fee:.2f} fee per contract per leg"),
+        ("Modeled fill costs", f"{rules.half_spread:.2f} half-spread per share and ${COMMISSION_PER_TRADE:.2f} per sell or roll"),
     ])
 
 

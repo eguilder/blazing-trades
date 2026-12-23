@@ -31,6 +31,7 @@ class WheelRulesTests(unittest.TestCase):
         review = wheel.review_day(state, bar, 10, vol, rules, d1)
         entry, = review.events
         self.assertEqual((entry.action, entry.put.quantity), ("SELL", 1))
+        self.assertEqual(entry.fees, 0.50)
         self.assertEqual(entry.put.expiry, date(2026, 7, 24))
         self.assertLessEqual(state.committed, rules.cash_limit)
 
@@ -38,7 +39,7 @@ class WheelRulesTests(unittest.TestCase):
         self.assertEqual(review.events, [])
         self.assertEqual(review.entry_status, "entry spacing not met")
 
-    def test_roll_replaces_the_put_and_charges_both_fees(self):
+    def test_roll_replaces_the_put_and_charges_one_fixed_commission(self):
         rules = wheel.Rules()
         put = wheel.Put(2, 120, date(2026, 7, 10))
         state = wheel.Portfolio([put])
@@ -50,7 +51,7 @@ class WheelRulesTests(unittest.TestCase):
         self.assertEqual(roll.action, "ROLL")
         self.assertEqual(roll.replacement.expiry, date(2026, 8, 14))
         self.assertEqual(roll.replacement.quantity, put.quantity)
-        self.assertEqual(roll.fees, 2 * rules.fee * put.quantity)
+        self.assertEqual(roll.fees, 0.50)
         self.assertEqual(state.puts, [roll.replacement])
         self.assertAlmostEqual(state.option_cash, roll.sell_credit - roll.buyback_cost - roll.fees)
 
@@ -63,6 +64,7 @@ class WheelRulesTests(unittest.TestCase):
             wheel.target_d1(rules.target_delta),
         )
         self.assertEqual([event.action for event in review.events], ["EXPIRE", "ASSIGN"])
+        self.assertEqual([event.fees for event in review.events], [0.0, 0.0])
         self.assertEqual(state.open_contracts, 0)
         self.assertEqual(state.assigned_lots, 2)
         self.assertEqual(state.assigned_cost, 20_000)
@@ -80,10 +82,17 @@ class WheelRulesTests(unittest.TestCase):
         first_sale, roll, second_sale = result.events
         self.assertEqual([event.action for event in result.events], ["SELL", "ROLL", "SELL"])
         self.assertEqual([event.spot for event in result.events], [100, 75, 75])
-        fill_cost = rules.tranche_size * (rules.half_spread * wheel.SHARES_PER_CONTRACT + rules.fee)
+        self.assertEqual([event.fees for event in result.events], [0.50, 0.50, 0.50])
+        fill_cost = rules.tranche_size * rules.half_spread * wheel.SHARES_PER_CONTRACT + 0.50
         self.assertAlmostEqual(first_sale.running_pnl, -fill_cost)
         self.assertAlmostEqual(roll.running_pnl, result.pnl + fill_cost)
         self.assertAlmostEqual(second_sale.running_pnl, result.pnl)
+
+    def test_legacy_ruleset_fee_is_ignored(self):
+        legacy = '{"schema_version": 1, "strategy": "csp_wheel", "parameters": {"fee": 0.65, "target_delta": 0.30}}'
+        with patch.object(wheel.Path, "read_text", return_value=legacy):
+            rules = wheel.load_rules()
+        self.assertEqual(rules, wheel.Rules(target_delta=0.30))
 
     def test_default_backtest_uses_the_full_csv_range(self):
         first = wheel.Bar(date(2023, 6, 20), 100)
