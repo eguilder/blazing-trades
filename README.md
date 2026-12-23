@@ -84,6 +84,8 @@ locally generated ruleset JSON files saved there.
 
 Two Tampermonkey userscripts that enhance the DeGiro portfolio page with options-specific features.
 
+![DeGiro options dashboard](img/degiro_ss_dashboard.png)
+
 ### Requirements
 
 - [Tampermonkey](https://www.tampermonkey.net/) browser extension
