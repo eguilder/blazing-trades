@@ -1,7 +1,10 @@
 import argparse
 import asyncio
+import json
 import unittest
 from datetime import date, timedelta
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -9,6 +12,16 @@ import short_strangle_service as service
 
 
 class ComboSnapshotTests(unittest.TestCase):
+    def ruleset_directory(self, entries):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        template = service.check.shared_rules.load_ruleset(service.DATA_DIR / "short_strangle_rules.json")
+        for filename, label, delta in entries:
+            ruleset = {**template, "name": label, "parameters": {**template["parameters"], "replacement_delta": delta}}
+            (root / filename).write_text(json.dumps(ruleset), encoding="utf-8")
+        return root
+
     def test_expensive_open_can_be_deferred_with_a_delta_reducing_stock_hedge(self):
         expiry = "20270115"
 
@@ -110,8 +123,9 @@ class ComboSnapshotTests(unittest.TestCase):
 
         default = "short_strangle_rules.json"
         alternate = "short_strangle_rules_mpwr.json"
+        data_dir = self.ruleset_directory([(default, "Default Short Strangle", 0.20), (alternate, "MPWR Short Strangle", 0.25)])
         parser = argparse.ArgumentParser()
-        service.add_spot_check_arguments(parser, service.DATA_DIR / default)
+        service.add_spot_check_arguments(parser, data_dir / default)
         args = parser.parse_args([])
         args.account = None
         args.demo = False
@@ -124,6 +138,7 @@ class ComboSnapshotTests(unittest.TestCase):
         ]
 
         with (
+            patch.object(service, "DATA_DIR", data_dir),
             patch.object(service.check, "IB", return_value=ib),
             patch.object(service.check, "activate_ruleset", side_effect=service.check.shared_rules.load_ruleset),
             patch.object(service, "review_group", side_effect=review) as review_group,
@@ -172,3 +187,72 @@ class ComboSnapshotTests(unittest.TestCase):
             self.assertEqual(request("select", alternate, first)["updatedAt"], refreshed["updatedAt"])
             self.assertTrue(request("select", default, first)["cached"])
             self.assertEqual(review_group.call_count, 5)
+
+    def test_roster_reviews_with_first_ticker_match_and_keeps_manual_selection(self):
+        default = "short_strangle_rules.json"
+        first_match, second_match = "frhc_1d_best_rules.json", "frhc_1d_refined_rules.json"
+        data_dir = self.ruleset_directory([
+            (default, "Default Short Strangle", 0.20),
+            ("frhcx_1d_best_rules.json", "FRHCX Short Strangle", 0.11),
+            (second_match, "FRHC Short Strangle", 0.29),
+            (first_match, "FRHC Short Strangle", 0.14),
+            ("zz_frhc_custom.json", "FRHC Short Strangle", 0.31),
+        ])
+        parser = argparse.ArgumentParser()
+        service.add_spot_check_arguments(parser, data_dir / default)
+        args = parser.parse_args([])
+        args.account, args.demo = None, False
+        expiry = (date.today() + timedelta(days=45)).strftime("%Y%m%d")
+        ib = MagicMock()
+        ib.isConnected.return_value = True
+        ib.reqPositions.return_value = [
+            SimpleNamespace(account="Account", position=-1, avgCost=100,
+                            contract=service.check.Option(symbol, expiry, strike, right, "SMART", currency="USD"))
+            for symbol in ("FRHC", "TEST") for right, strike in (("P", 90), ("C", 110))
+        ]
+        reviewed = []
+
+        def review(ib, symbol, legs, args, stock_positions, **kwargs):
+            reviewed.append((symbol, args.target_delta))
+            for leg in legs.values():
+                leg.mid_price = 1
+            return service.GroupReview(100, 0.25, "HOLD", [], 0, 0, {}, {})
+
+        with (
+            patch.object(service, "DATA_DIR", data_dir), patch.object(service.check, "IB", return_value=ib),
+            patch.object(service, "review_group", side_effect=review), patch.object(service, "PORTFOLIO_WAIT", 1),
+            patch.object(service.check, "activate_ruleset", side_effect=service.check.shared_rules.load_ruleset),
+        ):
+            app = service.create_app(args)
+            try:
+                client = app.test_client()
+
+                def request(**payload):
+                    response = client.post("/api/portfolio", headers={"X-Dashboard-Refresh": "1"}, json=payload)
+                    self.assertEqual(response.status_code, 200)
+                    state = response.get_json()
+                    for _ in range(3):
+                        if state["status"] != "loading":
+                            break
+                        state = client.get("/api/portfolio", query_string={"after": state["revision"]}).get_json()
+                    self.assertEqual(state["status"], "ready", state["message"])
+                    return state
+
+                roster = request(action="reload")
+                frhc, fallback = roster["snapshot"]["reviews"]
+                self.assertEqual((frhc["symbol"], frhc["rulesetKey"]), ("FRHC", first_match))
+                self.assertEqual((fallback["symbol"], fallback["rulesetKey"]), ("TEST", default))
+                self.assertEqual(reviewed, [("FRHC", 0.14), ("TEST", 0.20)])
+
+                key = frhc["comboKey"]
+                cached = request(action="select", ruleset=first_match, comboKey=key)
+                self.assertTrue(cached["cached"])
+                self.assertEqual(cached["snapshotRulesetKey"], first_match)
+                self.assertEqual(len(reviewed), 2)
+
+                refreshed = request(action="refresh", comboRulesets={key: second_match})
+                chosen, fallback = refreshed["snapshot"]["reviews"]
+                self.assertEqual((chosen["rulesetKey"], fallback["rulesetKey"]), (second_match, default))
+                self.assertEqual(reviewed[-2:], [("FRHC", 0.29), ("TEST", 0.20)])
+            finally:
+                app.extensions["stop_portfolio_worker"]()

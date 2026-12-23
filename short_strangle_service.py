@@ -111,6 +111,16 @@ def available_rulesets(startup=None):
     return paths, default_key
 
 
+def ticker_ruleset(symbol, rulesets, default):
+    ticker = symbol.casefold()
+    for key, (path, name) in rulesets.items():
+        stem = path.stem.casefold()
+        if (name.casefold().split(maxsplit=1)[0] == ticker or stem == ticker
+                or stem.startswith(ticker + "_") or stem == f"short_strangle_rules_{ticker}"):
+            return key
+    return default
+
+
 def historical_csvs():
     files = {}
     for key, path in data_files(".csv"):
@@ -777,7 +787,7 @@ def match_wings(pairs, long_options):
     return wings
 
 
-def collect_live(ib, args, progress, publish_positions, *, refresh_positions=False, target_combo=None):
+def collect_live(ib, args, progress, publish_positions, *, refresh_positions=False, target_combo=None, select_rules=None):
     if refresh_positions:
         progress("Requesting current positions from IBKR")
         broker_positions = ib.reqPositions()
@@ -826,11 +836,13 @@ def collect_live(ib, args, progress, publish_positions, *, refresh_positions=Fal
         if target_combo is None:
             unpaired += len(options) - 2 * len(pairs)
         for index, (symbol, expiry, legs) in enumerate(pairs):
-            if target_combo is not None and combo_key(account, symbol, currency, legs) != target_combo:
+            combo = combo_key(account, symbol, currency, legs)
+            if target_combo is not None and combo != target_combo:
                 continue
             progress(f"Reviewing {symbol} · {expiry}")
             try:
-                group_args = argparse.Namespace(**vars(args))
+                ruleset_key, config = select_rules(combo, symbol) if select_rules else (None, args)
+                group_args = argparse.Namespace(**vars(config))
                 group_args.currency = currency or args.currency
                 stock_positions = stock[(account, symbol, currency)]
                 review = review_group(ib, symbol, legs, group_args, stock_positions,
@@ -840,7 +852,10 @@ def collect_live(ib, args, progress, publish_positions, *, refresh_positions=Fal
                     preview_initial_margin(ib, account, symbol, group_args.currency, legs, review, stock_positions,
                                            group_args)
                 LOGGER.debug("%s %s decision: %s", symbol, expiry, review.action_label)
-                reviews.append(review_details(account, symbol, legs, review, args.risk_free_rate))
+                details = review_details(account, symbol, legs, review, group_args.risk_free_rate)
+                if ruleset_key is not None:
+                    details["rulesetKey"] = ruleset_key
+                reviews.append(details)
                 reviewed.append((account, symbol, legs, review))
             except Exception as exc:
                 if not ib.isConnected():
@@ -920,7 +935,7 @@ def retry_premiums(ib, missing, args, active):
                         ib.cancelMktData(contract)
 
 
-def collect_demo(args):
+def collect_demo(args, select_rules=None):
     spot, volatility = 184.72, 0.27
     expiry = check.shared_rules.next_monthly_expiry(date.today() + timedelta(days=29))
 
@@ -950,12 +965,16 @@ def collect_demo(args):
                 for (strike, delta), mid in zip(strikes, (1.92, 1.15, 0.67))]
 
     legs = {"P": make_leg("P", 165, -0.16, 1.65), "C": make_leg("C", 191, 0.38, 4.65)}
+    ruleset_key, args = select_rules(combo_key("Demo", "DEMO", "USD", legs), "DEMO") if select_rules else (None, args)
     review = propose_trade(legs, spot, 0.23, args, (), later_expiry, replacement_quotes)
+    details = review_details("Demo", "DEMO", legs, review, args.risk_free_rate)
+    if ruleset_key is not None:
+        details["rulesetKey"] = ruleset_key
     return {
         "positions": [portfolio_row(SimpleNamespace(account="Demo", contract=leg.contract,
                                                     position=leg.quantity, avgCost=250))
                       for leg in legs.values()],
-        "reviews": [review_details("Demo", "DEMO", legs, review, args.risk_free_rate)],
+        "reviews": [details],
         "warnings": [],
         "unpaired": 0,
     }
@@ -992,7 +1011,7 @@ def create_app(args):
         with lock:
             update_state(positionsPreview=rows)
 
-    def live_snapshot(config, target_combo):
+    def live_snapshot(config, target_combo, select_rules):
         nonlocal ib
         if ib is None:
             ib = check.IB()
@@ -1011,7 +1030,8 @@ def create_app(args):
                 ib.reqMarketDataType(config.market_data_type)
             try:
                 snapshot, reviewed = collect_live(ib, config, progress, publish_positions,
-                                                  refresh_positions=reusing_session, target_combo=target_combo)
+                                                  refresh_positions=reusing_session, target_combo=target_combo,
+                                                  select_rules=select_rules)
                 excess_liquidity = account_excess_liquidity(ib, config.account)
                 if not ib.isConnected():
                     raise ConnectionError("IBKR disconnected during the refresh.")
@@ -1021,9 +1041,9 @@ def create_app(args):
                     raise
                 progress("IBKR connection dropped · retrying refresh")
 
-    def refresh(key, path, filename, target_combo):
+    def refresh(key, path, filename, target_combo, rulesets, selections):
         started = time.monotonic()
-        cache_key = (target_combo, key)
+        cache_key = (target_combo, key) if selections is None else (target_combo, key, True)
         try:
             progress(f"Loading ruleset {filename}")
             try:
@@ -1033,14 +1053,27 @@ def create_app(args):
                 with lock:
                     update_state(status="error", message=f"Could not load ruleset {filename}.")
                 return
+            active_key, active_config = key, config
+
+            def select_rules(combo, symbol):
+                nonlocal active_key, active_config
+                selected = selections.get(combo)
+                if selected not in rulesets:
+                    selected = ticker_ruleset(symbol, rulesets, key)
+                if selected != active_key:
+                    active_config = load_spot_check_rules(args, rulesets[selected][0])
+                    active_key = selected
+                return active_key, active_config
+
+            selector = select_rules if selections is not None else None
             if config.demo:
-                snapshot, reviewed = collect_demo(config), []
+                snapshot, reviewed = collect_demo(config, selector), []
                 excess_liquidity = []
                 if target_combo is not None:
                     snapshot["positions"] = []
                     snapshot["reviews"] = [group for group in snapshot["reviews"] if group["comboKey"] == target_combo]
             else:
-                snapshot, reviewed, excess_liquidity = live_snapshot(config, target_combo)
+                snapshot, reviewed, excess_liquidity = live_snapshot(config, target_combo, selector)
             missing = missing_premiums(reviewed)
             data = dict(status="ready", message="", snapshot=snapshot, snapshotRuleset=filename,
                         snapshotRulesetKey=key,
@@ -1051,12 +1084,15 @@ def create_app(args):
             if target_combo is None:
                 # Seed each combo from the roster while giving it its own cache entry.
                 for index, group in enumerate(snapshot["reviews"]):
+                    panel_key = group.get("rulesetKey", key)
                     panel_missing = missing_premiums(reviewed[index:index + 1])
                     panel_data = {**data, "snapshot": {"positions": [], "reviews": [group],
                                                        "warnings": [], "unpaired": 0},
+                                  "snapshotRulesetKey": panel_key,
+                                  "snapshotRuleset": startup.name if panel_key == "@startup" else panel_key,
                                   "premiumWarnings": premium_warnings(panel_missing),
                                   "retryingPremiums": bool(panel_missing)}
-                    entries[(group["comboKey"], key)] = (expires_at, panel_data)
+                    entries[(group["comboKey"], panel_key)] = (expires_at, panel_data)
             with lock:
                 if target_combo is None or snapshot["reviews"]:
                     snapshots.update(entries)
@@ -1090,7 +1126,12 @@ def create_app(args):
             changes = dict(premiumWarnings=premium_warnings(missing), retryingPremiums=False)
             updated_reviews = snapshot["reviews"]
             if len(missing) < initial_count:
-                updated_reviews = [review_details(*item, config.risk_free_rate) for item in reviewed]
+                updated_reviews = []
+                for group, item in zip(snapshot["reviews"], reviewed):
+                    details = review_details(*item, config.risk_free_rate)
+                    if "rulesetKey" in group:
+                        details["rulesetKey"] = group["rulesetKey"]
+                    updated_reviews.append(details)
                 changes["snapshot"] = {**snapshot, "reviews": updated_reviews}
                 changes["updatedAt"] = datetime.now(timezone.utc).isoformat()
             with lock:
@@ -1098,13 +1139,14 @@ def create_app(args):
                     entry = entries[scope]
                     if snapshots.get(scope) is entry:
                         entry[1].update(**changes)
-                        if state["status"] == "ready" and (state["comboKey"], state["ruleset"]) == scope:
+                        state_scope = (target_combo, key) if scope == cache_key else scope
+                        if state["status"] == "ready" and (state["comboKey"], state["ruleset"]) == state_scope:
                             update_state(**changes)
 
                 update_snapshot(cache_key, changes)
                 if target_combo is None:
                     for index, group in enumerate(updated_reviews):
-                        scope = (group["comboKey"], key)
+                        scope = (group["comboKey"], group.get("rulesetKey", key))
                         panel_data = entries[scope][1]
                         if not panel_data["retryingPremiums"]:
                             continue
@@ -1213,6 +1255,11 @@ def create_app(args):
             target_combo = payload.get("comboKey")
             if target_combo is not None and (not isinstance(target_combo, str) or not target_combo):
                 return jsonify(error="Invalid combo selection."), 400
+            selections = None
+            if target_combo is None and "ruleset" not in payload:
+                selections = payload.get("comboRulesets", {})
+                if not isinstance(selections, dict) or any(not isinstance(key, str) for key in selections.values()):
+                    return jsonify(error="Invalid combo ruleset selections."), 400
         with lock:
             if state["status"] != "loading" or not catalog:
                 rulesets, default = available_rulesets(startup)
@@ -1222,23 +1269,24 @@ def create_app(args):
                                          for key, (path, name) in rulesets.items()])
             if request.method == "POST" and state["status"] != "loading":
                 current = state["ruleset"]
-                key = payload.get("ruleset", current if current in rulesets else default)
+                key = default if selections is not None else payload.get("ruleset", current if current in rulesets else default)
                 if not isinstance(key, str) or key not in rulesets:
                     return jsonify(error="This ruleset is unavailable. Reload the page to update the list."), 400
                 path, _ = rulesets[key]
                 filename = path.name if key == "@startup" else key
-                cache_key = (target_combo, key)
+                cache_key = (target_combo, key) if selections is None else (target_combo, key, True)
                 now = time.monotonic()
                 for cached_key, (expires_at, _) in list(snapshots.items()):
                     if now >= expires_at or cached_key[1] not in rulesets:
                         del snapshots[cached_key]
-                if action == "select" and cache_key in snapshots:
+                if action == "select" and selections is None and cache_key in snapshots:
                     _, data = snapshots[cache_key]
                     update_state(**data, ruleset=key, comboKey=target_combo, cached=True)
                     LOGGER.debug("Reused cached snapshot for %s", filename)
                     return jsonify(**state, **catalog)
                 snapshots.pop(cache_key, None)
-                update_state(status="loading", message=f"Reviewing positions with {filename}", ruleset=key,
+                message = "Reviewing positions with their combo rulesets" if selections is not None else f"Reviewing positions with {filename}"
+                update_state(status="loading", message=message, ruleset=key,
                              comboKey=target_combo,
                              positionsPreview=None, premiumWarnings=[], retryingPremiums=False, cached=False)
                 if worker_loop is None:
@@ -1246,7 +1294,7 @@ def create_app(args):
                     worker_thread = threading.Thread(target=run_worker, args=(worker_loop,),
                                                      name="portfolio-refresh", daemon=True)
                     worker_thread.start()
-                worker_loop.call_soon_threadsafe(jobs.put_nowait, (key, path, filename, target_combo))
+                worker_loop.call_soon_threadsafe(jobs.put_nowait, (key, path, filename, target_combo, rulesets, selections))
             elif request.method == "POST":
                 LOGGER.debug("Refresh already running for %s", state["ruleset"])
             return jsonify(**state, **catalog)
@@ -1547,11 +1595,11 @@ const rightName = right => right === "P" ? "Put" : "Call";
 const rightClass = right => right === "P" ? "put" : "call";
 const marketTypes = {1: "Live", 2: "Frozen", 3: "Delayed", 4: "Delayed-frozen"};
 const panelResults = new Map();
-let refreshQueue = [];
+const comboSelections = new Map();
 let excessLiquidity = [];
 const collapsedPanels = new Set();
 const collapsedCombos = new Set();
-let snapshot, renderedAt, rosterResult, defaultRuleset, revision, pendingCombo, loadingPortfolio = false;
+let snapshot, renderedAt, rosterResult, revision, pendingCombo, pendingSelection, loadingPortfolio = false;
 let initialRefreshPending = true;
 let levels = [], charts = [], rulesetCatalog = [], blocks = [];
 let premiumWatch;
@@ -1631,7 +1679,7 @@ function renderReview() {
   charts = [];
   blocks = (snapshot?.reviews || []).map(group => {
     const key = group.comboKey;
-    return panelResults.get(key) || {key, group, ruleset: rosterResult.ruleset, result: rosterResult};
+    return panelResults.get(key) || {key, group, ruleset: group.rulesetKey || rosterResult.ruleset, result: rosterResult};
   });
   if (!blocks.length) {
     $("review").innerHTML = '<div class="notice">No matched short put and call pairs available for review.</div>';
@@ -1997,7 +2045,10 @@ function setPortfolioBusy(busy) {
 async function load(action, ruleset, comboKey, waitForUpdate = false) {
   if (loadingPortfolio) return;
   premiumWatch?.abort();
-  if (action) pendingCombo = comboKey;
+  if (action) {
+    pendingCombo = comboKey;
+    pendingSelection = action === "select" ? ruleset : undefined;
+  }
   loadingPortfolio = true;
   setPortfolioBusy(true);
   let next;
@@ -2005,11 +2056,11 @@ async function load(action, ruleset, comboKey, waitForUpdate = false) {
     const url = waitForUpdate ? "/api/portfolio?after=" + revision : "/api/portfolio";
     const response = await fetch(url, action ?
       {method: "POST", headers: {"X-Dashboard-Refresh": "1", "Content-Type": "application/json"},
-       body: JSON.stringify({ruleset, action, comboKey})} : {});
+       body: JSON.stringify(comboKey ? {ruleset, action, comboKey} :
+         {action, comboRulesets: Object.fromEntries(comboSelections)})} : {});
     const state = await response.json();
     if (!response.ok) throw new Error(state.error || "Portfolio request failed.");
     rulesetCatalog = state.rulesets;
-    defaultRuleset = state.defaultRuleset;
     const feed = $("feed");
     feed.textContent = state.demo ? "Demo data" : "IBKR · " + marketTypes[state.marketDataType];
     feed.dataset.status = state.status;
@@ -2022,7 +2073,7 @@ async function load(action, ruleset, comboKey, waitForUpdate = false) {
     if (initialRefreshPending && state.status !== "loading") {
       next = () => {
         initialRefreshPending = false;
-        load("reload", defaultRuleset);
+        load("reload");
       };
       return;
     }
@@ -2033,12 +2084,11 @@ async function load(action, ruleset, comboKey, waitForUpdate = false) {
       if (key === null) {
         snapshot = state.snapshot;
         rosterResult = result;
+        panelResults.clear();
         const rosterKeys = new Set(snapshot.reviews.map(group => group.comboKey));
-        for (const [id, block] of panelResults) {
-          if (!rosterKeys.has(id) || block.ruleset === result.ruleset ||
-              !rulesetCatalog.some(item => item.key === block.ruleset)) panelResults.delete(id);
+        for (const [id, selected] of comboSelections) {
+          if (!rosterKeys.has(id) || !rulesetCatalog.some(item => item.key === selected)) comboSelections.delete(id);
         }
-        refreshQueue = refreshQueue.filter(id => panelResults.has(id));
         showPortfolio(snapshot);
       } else {
         const index = blocks.findIndex(block => block.key === key);
@@ -2046,6 +2096,7 @@ async function load(action, ruleset, comboKey, waitForUpdate = false) {
         if (index >= 0 && group) {
           const block = {key, group, ruleset: result.ruleset, result};
           panelResults.set(key, block);
+          if (key === pendingCombo && result.ruleset === pendingSelection) comboSelections.set(key, result.ruleset);
           updateCombo(index, block);
         } else if (index >= 0) {
           restoreRulesetSelection(key);
@@ -2061,17 +2112,10 @@ async function load(action, ruleset, comboKey, waitForUpdate = false) {
     }
     revision = state.revision;
     if (state.status === "idle") {
-      next = () => load("select", defaultRuleset);
+      next = () => load("reload");
     } else if (state.status === "loading") {
       next = () => load(undefined, undefined, undefined, true);
-    } else if (state.status === "ready" && refreshQueue.length) {
-      next = () => {
-        const key = refreshQueue.shift();
-        const {ruleset} = panelResults.get(key);
-        load("refresh", ruleset, key);
-      };
     } else {
-      refreshQueue.length = 0;
       if (state.status === "error") restoreRulesetSelection();
       if (state.retryingPremiums && !$("positions-workspace").hidden) watchPremiums();
     }
@@ -2080,10 +2124,9 @@ async function load(action, ruleset, comboKey, waitForUpdate = false) {
     $("notice").classList.remove("warning");
     $("notice").classList.add("error");
     $("notice").textContent = error.message || "Could not reach the portfolio service. Refresh to retry.";
-    refreshQueue.length = 0;
     restoreRulesetSelection();
   } finally {
-    if (!next) pendingCombo = undefined;
+    if (!next) pendingCombo = pendingSelection = undefined;
     loadingPortfolio = false;
     setPortfolioBusy(Boolean(next));
     if (next && !$("positions-workspace").hidden) next();
@@ -2133,10 +2176,7 @@ async function watchPremiums() {
   }
 }
 
-$("refresh").addEventListener("click", () => {
-  refreshQueue.push(...blocks.filter(block => block.ruleset !== defaultRuleset).map(block => block.key));
-  load("refresh", defaultRuleset);
-});
+$("refresh").addEventListener("click", () => load("refresh"));
 $("review").addEventListener("change", event => {
   if (!event.target.matches("[data-ruleset]")) return;
   const block = blocks[Number(event.target.closest(".strangle-block").dataset.position)];

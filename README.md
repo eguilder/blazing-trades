@@ -524,7 +524,7 @@ Open [Positions](http://127.0.0.1:8088/) or go directly to
 | `--web-port` | `8088` | HTTP port for the dashboard |
 | `--host`, `--port`, `--client-id` | `127.0.0.1`, `7496`, `783` | TWS or Gateway API connection and preferred client ID. |
 | `--market-data-type` | `4` (delayed-frozen) | Use `1` for live, `2` for frozen, or `3` for delayed quotes. |
-| `--ruleset` | `data/short_strangle_rules.json` | Initial Positions ruleset |
+| `--ruleset` | `data/short_strangle_rules.json` | Positions fallback when a combo has no ticker match |
 | `--account`, `--symbol` | All accounts and symbols | Limit the Positions view |
 | `--debug` | Off | Log connection, position retrieval, option quote batches, decisions, and total refresh time |
 
@@ -544,7 +544,9 @@ Use `IB_STRANGLE_SERVICE_CLIENT_ID` to set the dashboard's starting client ID.
   changes. It reconnects on refresh if TWS or Gateway has dropped the session.
   The client ID stays reserved while the session is open.
 - Each **Ruleset** selector lists valid strategy JSON files under `data/`,
-  including subfolders. It changes the proposed trade for that block using
+  including subfolders. Each combo starts with the first ruleset in the list
+  matching its ticker, or uses the configured default if none matches. Manual
+  choices carry through **Refresh positions**. The selector changes the proposed trade for that block using
   the same decision and strike-selection logic as `short_strangle_spot_check.py`.
   Ruleset snapshots are cached for 15 minutes per combo and ruleset.
   **Reload** fetches fresh data for the selected ruleset in that combo.
