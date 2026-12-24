@@ -342,6 +342,11 @@ def greeks_are_ready(greeks):
     )
 
 
+def finite_or_none(value):
+    # ib_insync uses NaN for missing ticker fields. JSON clients require null.
+    return value if value is not None and math.isfinite(value) else None
+
+
 def request_option_tickers(items):
     tickers = {}
     try:
@@ -461,8 +466,12 @@ def request_underlying_quotes(underlyings):
                 "spotPrice": spot_prices.get(underlying),
                 "spotIsLive": getattr(tickers.get(underlying), "marketDataType", None) == 1,
                 "previousClose": closes[-2] if len(closes) >= 2 else (closes[-1] if closes else None),
-                "historicalVolatility": getattr(tickers.get(underlying), "histVolatility", None),
-                "impliedVolatility": getattr(tickers.get(underlying), "impliedVolatility", None)
+                "historicalVolatility": finite_or_none(
+                    getattr(tickers.get(underlying), "histVolatility", None)
+                ),
+                "impliedVolatility": finite_or_none(
+                    getattr(tickers.get(underlying), "impliedVolatility", None)
+                )
             }
         for underlying, contract in valid_contracts.items():
             if ticker_has_data(tickers.get(underlying)):
@@ -636,10 +645,10 @@ def greeks():
                 continue
             delta = g.delta
             theta = g.theta
-            gamma = g.gamma
-            vega = g.vega
-            implied_volatility = g.impliedVol
-            underlying_price = g.undPrice
+            gamma = finite_or_none(g.gamma)
+            vega = finite_or_none(g.vega)
+            implied_volatility = finite_or_none(g.impliedVol)
+            underlying_price = finite_or_none(g.undPrice)
 
             premium_trace = current_premium_details(
                 ticker,
