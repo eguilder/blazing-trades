@@ -555,6 +555,9 @@ Use `IB_STRANGLE_SERVICE_CLIENT_ID` to set the dashboard's starting client ID.
   pair for the same account, symbol and currency, excluding pairs already
   shown in other panels. If the match is unclear, a warning appears above
   the previous snapshot. Use **Refresh positions** to rebuild the list.
+- For a **HOLD** decision, the Proposed trade panel compares the current
+  DTE and absolute leg deltas with the active ruleset. Each action lists its
+  met and unmet conditions, including any optional risk rules.
 - Panopticon limits rolls to **60 calendar days from the review date**.
   Both legs must move to the same monthly expiry after the later of their
   current expiries. If no eligible expiry fits, the dashboard shows **NO TRADE**

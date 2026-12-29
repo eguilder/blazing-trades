@@ -198,6 +198,7 @@ class RuleDecision:
     action: str
     reasons: tuple[str, ...]
     replacement_rights: tuple[str, ...] = ()
+    hold_checks: tuple[tuple[str, tuple[tuple[str, bool], ...]], ...] = ()
 
 
 def classify_position(
@@ -216,6 +217,7 @@ def classify_position(
     close_review_delta: float | None = None,
     vol_spike_ratio: float | None = None,
     single_leg_keep_delta_min: float | None = None,
+    explain_hold: bool = False,
 ) -> RuleDecision:
     """Apply the shared precedence rules to a short strangle snapshot."""
     if "RULESET" not in globals():
@@ -268,14 +270,17 @@ def classify_position(
     risk_delta = PARAMETERS.get("risk_reposition_delta")
     risk_roll_delta = PARAMETERS.get("risk_roll_delta")
     roll_delta = min(value for value in (alert_delta, risk_delta, risk_roll_delta) if value is not None)
-    if dte <= ROLL_DTE and max_delta >= roll_delta:
+    roll_window = dte <= ROLL_DTE
+    roll_threat = max_delta >= roll_delta
+    if roll_window and roll_threat:
         return RuleDecision(
             "ROLL",
             (f"DTE is {ROLL_DTE} or less and a short leg is threatened; roll both legs into the same new expiration",),
             ("P", "C"),
         )
 
-    if max_delta >= close_review_delta and (vol_spike or strike_breach):
+    close_threat = max_delta >= close_review_delta
+    if close_threat and (vol_spike or strike_breach):
         reasons = [f"short-leg delta is at least {close_review_delta:.2f}"]
         if vol_spike:
             reasons.append("option volatility is elevated versus its historical baseline")
@@ -288,7 +293,7 @@ def classify_position(
             f"short-leg absolute delta reached the {risk_roll_delta:.2f} risk roll threshold; roll both legs to a later monthly expiry",
         ), ("P", "C"))
 
-    if risk_delta is not None and dte > ROLL_DTE and max_delta >= risk_delta:
+    if risk_delta is not None and not roll_window and max_delta >= risk_delta:
         triggered = tuple(right for right, delta in (("P", abs_put), ("C", abs_call)) if delta >= risk_delta)
         rights, scope_reason = adjustment_rights(triggered)
         return RuleDecision("REPOSITION", (
@@ -296,7 +301,9 @@ def classify_position(
             scope_reason,
         ), rights)
 
-    if abs_put < alert_delta and abs_call < alert_delta and min(abs_put, abs_call) < LOW_DELTA_TRIGGER:
+    below_alert = abs_put < alert_delta and abs_call < alert_delta
+    low_delta = min(abs_put, abs_call) < LOW_DELTA_TRIGGER
+    if below_alert and low_delta:
         rights = tuple(right for right, delta in (("P", abs_put), ("C", abs_call)) if delta < LOW_DELTA_REPLACE_BELOW)
         rights, scope_reason = adjustment_rights(rights)
         return RuleDecision("REPOSITION", (
@@ -305,10 +312,9 @@ def classify_position(
             scope_reason,
         ), rights)
 
-    if (
-        EARLY_REPOSITION_MIN_DTE <= dte <= EARLY_REPOSITION_MAX_DTE
-        and max_delta >= alert_delta
-    ):
+    early_window = EARLY_REPOSITION_MIN_DTE <= dte <= EARLY_REPOSITION_MAX_DTE
+    alert_reached = max_delta >= alert_delta
+    if early_window and alert_reached:
         rights = tuple(right for right, delta in (("P", abs_put), ("C", abs_call)) if delta >= alert_delta)
         rights, scope_reason = adjustment_rights(rights)
         return RuleDecision("REPOSITION", (
@@ -317,7 +323,9 @@ def classify_position(
             scope_reason,
         ), rights)
 
-    if dte > LONG_REPOSITION_MIN_DTE and max_delta >= threat_delta:
+    long_window = dte > LONG_REPOSITION_MIN_DTE
+    threatened = max_delta >= threat_delta
+    if long_window and threatened:
         rights = tuple(right for right, delta in (("P", abs_put), ("C", abs_call)) if delta >= threat_delta)
         rights, scope_reason = adjustment_rights(rights)
         return RuleDecision("REPOSITION", (
@@ -333,5 +341,34 @@ def classify_position(
             f"(|P|={abs_put:.3f}, |C|={abs_call:.3f}), but no action rule's full "
             f"conditions were met at {dte} DTE"
         )
-    return RuleDecision("HOLD", (reason,))
+    if not explain_hold:
+        return RuleDecision("HOLD", (reason,))
+
+    # Capture the active rules here, before another symbol loads a different ruleset.
+    early_days = (str(EARLY_REPOSITION_MIN_DTE) if EARLY_REPOSITION_MIN_DTE == EARLY_REPOSITION_MAX_DTE
+                  else f"{EARLY_REPOSITION_MIN_DTE}–{EARLY_REPOSITION_MAX_DTE}")
+    checks = []
+
+    def add(name, *conditions):
+        checks.append((name, conditions))
+
+    def delta_check(limit, met):
+        return f"Highest |Δ| ≥ {limit:.3f}", met
+
+    add("Reposition", (f"DTE > {LONG_REPOSITION_MIN_DTE}", long_window),
+        delta_check(threat_delta, threatened))
+    add("Early reposition", (f"{early_days} DTE", early_window),
+        (f"Alert at |Δ| ≥ {alert_delta:.3f}", alert_reached))
+    add("Roll both legs", (f"DTE ≤ {ROLL_DTE}", roll_window),
+        delta_check(roll_delta, roll_threat))
+    if risk_roll_delta is not None:
+        add("Risk roll", delta_check(risk_roll_delta, max_delta >= risk_roll_delta))
+    if risk_delta is not None:
+        add("Risk reposition", (f"DTE > {ROLL_DTE}", not roll_window),
+            delta_check(risk_delta, max_delta >= risk_delta))
+    add("Tighten low delta", (f"Both |Δ| < {alert_delta:.3f}", below_alert),
+        (f"Lowest |Δ| < {LOW_DELTA_TRIGGER:.3f}", low_delta))
+    add("Close review", delta_check(close_review_delta, close_threat),
+        (f"Strike breach or IV ≥ {vol_spike_ratio:g} × HV", strike_breach or vol_spike))
+    return RuleDecision("HOLD", (reason,), hold_checks=tuple(checks))
 

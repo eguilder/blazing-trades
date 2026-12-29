@@ -282,6 +282,7 @@ class GroupReview:
     wings: list[DashboardLeg] = field(default_factory=list)
     init_margin_change: float | None = None
     margin_preview_issue: str = ""
+    hold_checks: tuple = ()
 
     @property
     def trade_shares(self) -> float:
@@ -521,6 +522,7 @@ def propose_trade(legs, spot, historical_vol, args, stock_positions, later_expir
     return GroupReview(
         spot, historical_vol, action, reasons, stock_shares, hedge_shares,
         replacements, replacement_issues, wings=list(wings),
+        hold_checks=rule_decision.hold_checks if action == "HOLD" else (),
     )
 
 
@@ -765,6 +767,8 @@ def review_details(account, symbol, legs, review, rate):
         "historicalVol": review.historical_vol,
         "action": review.action_label,
         "reasons": review.reasons,
+        "holdChecks": [{"rule": name, "conditions": [{"text": text, "met": met} for text, met in conditions]}
+                       for name, conditions in review.hold_checks],
         "current": position_details(legs, review.spot, rate, review.stock_shares, {}, review.wings),
         "proposed": proposed,
         "issues": review.replacement_issues,
@@ -1623,6 +1627,14 @@ PAGE = r"""<!doctype html>
     border-left: 3px solid var(--amber); border-radius: 4px; }
   .empty { color: var(--muted); padding: 26px 18px; }
   .empty .action-copy { border-top: 0; padding-top: 0; }
+  .hold-checks h3 { font-size: 16px; color: var(--text); margin: 0 0 8px; }
+  .hold-checks .values { font: 600 13px var(--mono); color: var(--text); margin: 14px 0; }
+  .rule-check { border-top: 1px solid var(--line); padding: 13px 0; display: grid;
+    grid-template-columns: minmax(115px, 30%) 1fr; gap: 8px; }
+  .rule-check b { color: var(--text); }
+  .rule-check span { display: block; margin-bottom: 4px; }
+  .rule-check .met { color: var(--green); }
+  .rule-check .unmet { color: var(--amber); }
   .model-note { color: var(--dim); font-size: 12px; padding: 11px 1px; }
   .portfolio { margin-top: 16px; padding: 13px 15px; }
   .portfolio .details { margin-top: 10px; }
@@ -1734,10 +1746,24 @@ function expiries(group) {
   return [...new Set(group.current.legs.map(leg => leg.expiry))].join(" / ");
 }
 
+function holdChecks(group) {
+  const [put, call] = group.current.legs;
+  const values = Math.min(put.dte, call.dte) + ' DTE · Put |Δ| ' + num(Math.abs(put.delta), 3) +
+    ' · Call |Δ| ' + num(Math.abs(call.delta), 3);
+  const rows = group.holdChecks.map(({rule, conditions}) =>
+    '<div class="rule-check"><b>' + escape(rule) + '</b><div>' +
+    conditions.map(({text, met}) => '<span class="' + (met ? 'met' : 'unmet') + '">' +
+      (met ? '✓ Met' : '× Unmet') + ' · ' + escape(text) + '</span>').join('') + '</div></div>');
+  return '<div class="hold-checks"><h3>Why HOLD?</h3>' +
+    '<p>Each action requires all its conditions to be met.</p><p class="values">' + values + '</p>' +
+    rows.join('') + '</div>';
+}
+
 function tradeCopy(group) {
   const {account, tradeShares, replacementNeeded, cashFlow, currency, wideSpreads = [], issues, action, reasons,
     initMarginChange, marginPreviewIssue} = group;
   const messages = [];
+  if (action === "HOLD" && group.holdChecks?.length) return holdChecks(group);
   if (tradeShares || replacementNeeded) {
     const baseCurrency = excessLiquidity.find(row => row.account === account)?.currency;
     const margin = numeric(initMarginChange) ? signed(initMarginChange, 2) : "Unavailable";

@@ -44,6 +44,28 @@ class ProposalQuoteTests(unittest.TestCase):
                 lambda right, *_: chain[right], refine,
             )
 
+    def test_hold_explains_the_active_rules_even_after_switching_symbols(self):
+        self.args.threat_delta = 0.55
+        self.args.close_delta = 0.62
+        self.args.vol_spike_ratio = 1.66
+        for right, strike, delta in (("P", 150, -0.380), ("C", 185, 0.349)):
+            leg = self.legs[right]
+            leg.contract.lastTradeDateOrContractMonth = "20270319"
+            leg.contract.strike = strike
+            leg.delta = delta
+        with patch.multiple(service.check.shared_rules, ALERT_DELTA=0.19, ROLL_DTE=34,
+                            EARLY_REPOSITION_MIN_DTE=47, EARLY_REPOSITION_MAX_DTE=47,
+                            LONG_REPOSITION_MIN_DTE=58, LOW_DELTA_TRIGGER=0.08):
+            review = service.propose_trade(self.legs, 178.24, 1.173, self.args, (), None, None)
+        details = service.review_details("Account", "FRHC", self.legs, review, 0.05)
+        self.assertEqual(details["action"], "HOLD")
+        checks = {row["rule"]: {c["text"]: c["met"] for c in row["conditions"]}
+                  for row in details["holdChecks"]}
+        self.assertEqual(checks["Reposition"], {"DTE > 58": True, "Highest |Δ| ≥ 0.550": False})
+        self.assertEqual(checks["Early reposition"], {"47 DTE": False, "Alert at |Δ| ≥ 0.190": True})
+        self.assertFalse(checks["Roll both legs"]["DTE ≤ 34"])
+        self.assertTrue(all(not all(row.values()) for row in checks.values()))
+
     def test_mixed_expiries_cannot_force_a_roll_past_60_dte(self):
         self.legs["P"].contract.lastTradeDateOrContractMonth = "20270319"
         self.legs["P"].delta = -0.366

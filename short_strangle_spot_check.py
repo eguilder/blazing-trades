@@ -630,6 +630,7 @@ def decision(legs: dict[str, Leg], spot: float | None, historical_vol: float | N
         threat_delta=threat_delta,
         close_review_delta=close_delta,
         vol_spike_ratio=vol_ratio,
+        explain_hold=True,
     )
     return result
 
