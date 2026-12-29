@@ -34,6 +34,7 @@ LOGGER = logging.getLogger(__name__)
 PORTFOLIO_WAIT = 20
 RULESET_CACHE_TTL = 15 * 60
 OPTION_MODEL_GRACE = 2.0
+MAX_OPTION_SPREAD = 0.50
 MARGIN_PREVIEW_TIMEOUT = 8
 
 
@@ -142,6 +143,8 @@ class DashboardLeg(check.Leg):
     theta_estimated: bool = False
     iv_source: str | None = None
     fallback_volatility: float | None = None
+    bid: float | None = None
+    ask: float | None = None
 
 
 def greek_value(greeks: object | None, name: str) -> float | None:
@@ -164,6 +167,23 @@ def greek_value(greeks: object | None, name: str) -> float | None:
 class DashboardChainQuote(check.ChainQuote):
     computation: object | None = None
     theta_estimated: bool = False
+
+
+def relative_spread(quote) -> float | None:
+    """Full spread as a fraction of the midpoint of a positive, uncrossed market."""
+    bid, ask = check.bid_ask_prices(quote)
+    if bid is None or ask is None or bid <= 0:
+        return None
+    return (ask - bid) / ((bid + ask) / 2)
+
+
+def spread_issue(quote) -> str | None:
+    spread = relative_spread(quote)
+    if spread is None:
+        return "has no valid bid/ask quote"
+    if spread > MAX_OPTION_SPREAD and not math.isclose(spread, MAX_OPTION_SPREAD, rel_tol=1e-12):
+        return f"has a bid/ask spread of {spread:.1%} of midpoint, above the {MAX_OPTION_SPREAD:.0%} limit"
+    return None
 
 
 def option_computation(ticker, calculated=None):
@@ -239,6 +259,7 @@ def quote_replacement_batch(ib, batch, args, spot, historical_vol):
                    for greeks in (option_computation(ticker) for _, ticker in subscriptions)) and (
                         time.monotonic() >= prefer_model_until or all(
                             greek_value(getattr(ticker, "modelGreeks", None), "impliedVol") is not None
+                            and relative_spread(ticker) is not None
                             for _, ticker in subscriptions)):
                 break
             ib.sleep(.25)
@@ -271,8 +292,14 @@ class GroupReview:
     margin_preview_issue: str = ""
 
     @property
+    def trade_shares(self) -> float:
+        return 0 if self.replacement_issues else self.hedge_shares - self.stock_shares
+
+    @property
     def action_label(self) -> str:
-        return f"CLOSE_HEDGE + {self.action}" if self.stock_shares else self.action
+        if self.stock_shares and not self.replacement_issues:
+            return f"CLOSE_HEDGE + {self.action}"
+        return self.action
 
 
 def request_position_quote(ib, leg, args, cache, progress):
@@ -292,18 +319,19 @@ def request_position_quote(ib, leg, args, cache, progress):
         prefer_model_until = time.monotonic() + min(args.wait, OPTION_MODEL_GRACE)
         while True:
             greeks = option_computation(ticker)
-            quoted = option_premium(ticker)
             ready = all(hasattr(greeks, name) for name in ("impliedVol", "delta", "theta", "gamma", "vega"))
             model_ready = greek_value(getattr(ticker, "modelGreeks", None), "impliedVol") is not None
             now = time.monotonic()
             if leg.quantity > 0:
+                quote_ready = option_premium(ticker) is not None
                 greeks_ready = hasattr(greeks, "theta") or now >= prefer_model_until
             else:
+                quote_ready = relative_spread(ticker) is not None
                 greeks_ready = ready and (model_ready or now >= prefer_model_until)
-            if (quoted is not None and greeks_ready) or now >= deadline:
+            if (quote_ready and greeks_ready) or now >= deadline:
                 break
             ib.sleep(0.25)
-        result = (greeks, option_premium(ticker, greeks), check.bid_ask_mid(ticker))
+        result = (greeks, option_premium(ticker, greeks), check.bid_ask_mid(ticker), *check.bid_ask_prices(ticker))
         if con_id:
             cache[key] = result
         return result
@@ -325,7 +353,7 @@ def review_group(
         cache[underlying_key] = check.request_underlying(ib, symbol, args)
     spot, historical_vol = cache[underlying_key]
     for leg in legs.values():
-        greeks, premium, mid_price = request_position_quote(ib, leg, args, cache, progress)
+        greeks, premium, mid_price, leg.bid, leg.ask = request_position_quote(ib, leg, args, cache, progress)
         leg.underlying_price = greek_value(greeks, "undPrice") or spot
         greeks = complete_computation(ib, leg.contract, greeks, mid_price, leg.underlying_price, args.exchange)
         apply_option_greeks(leg, greeks, spot or leg.underlying_price, historical_vol, args.risk_free_rate)
@@ -339,7 +367,9 @@ def review_group(
     for wing in wings:
         greeks = None
         try:
-            greeks, wing.premium, wing.mid_price = request_position_quote(ib, wing, args, cache, progress)
+            greeks, wing.premium, wing.mid_price, wing.bid, wing.ask = request_position_quote(
+                ib, wing, args, cache, progress
+            )
         except Exception:
             if not ib.isConnected():
                 raise
@@ -416,11 +446,8 @@ def propose_trade(legs, spot, historical_vol, args, stock_positions, later_expir
     stock_shares = sum(float(position.position) for position in stock_positions)
     if abs(stock_shares) <= 1e-9:
         stock_shares = 0.0
-    if stock_shares:
-        reasons.append(
-            f"existing stock position ({stock_shares:+g} shares) must be closed with the advised option action; do not add to the hedge"
-        )
     replacements = {}
+    hedge_quotes = {}
     replacement_issues = {}
     shared_roll_expiry = None
     if action == "ROLL":
@@ -431,7 +458,6 @@ def propose_trade(legs, spot, historical_vol, args, stock_positions, later_expir
         shared_roll_expiry = later_expiry(latest_current_expiry, target_expiry)
     for right in rights_to_replace:
         leg = legs[right]
-        replacements[right] = None
         replacement_expiry = shared_roll_expiry if action == "ROLL" else leg.expiry
         if not replacement_expiry:
             replacement_issues[right] = "no eligible monthly expiry"
@@ -442,17 +468,29 @@ def propose_trade(legs, spot, historical_vol, args, stock_positions, later_expir
             if leg.delta is not None and abs(leg.delta) < check.SINGLE_LEG_KEEP_DELTA_MIN
             else args.target_delta
         )
-        replacement = check.nearest_delta(quotes, right, target_delta)
+        eligible = [quote for quote in quotes if spread_issue(quote) is None]
+        replacement = check.nearest_delta(eligible, right, target_delta)
         if replacement is not None and refine_replacement:
             refine_replacement(replacement, spot)
             if replacement.abs_delta is None or replacement.abs_delta > target_delta + 1e-9:
                 replacement = check.nearest_delta(
-                    (quote for quote in quotes if not quote.delta_estimated), right, target_delta
+                    (quote for quote in eligible if not quote.delta_estimated), right, target_delta
                 )
                 if replacement is not None:
                     refine_replacement(replacement, spot)
         if replacement is not None:
             replacements[right] = replacement
+            hedge_quotes[right] = replacement
+            continue
+        closest = check.nearest_delta(quotes, right, target_delta)
+        if closest is not None and (issue := spread_issue(closest)):
+            replacement_issues[right] = (
+                f"{check.parse_expiry(replacement_expiry)} strike {closest.contract.strike:g} {issue}. "
+                f"No strike meets both the delta and {MAX_OPTION_SPREAD:.0%} spread limits."
+            )
+            # A wide two-sided market can trigger the existing stock-only hedge.
+            if relative_spread(closest) is not None:
+                hedge_quotes[right] = closest
             continue
         deltas = [quote.abs_delta for quote in quotes if quote.abs_delta is not None]
         if not quotes:
@@ -464,9 +502,10 @@ def propose_trade(legs, spot, historical_vol, args, stock_positions, later_expir
                       f"across {len(quotes)} listed contracts; lowest |delta| {min(deltas):.3f}")
         replacement_issues[right] = detail
     hedge_shares = 0
-    if action in {"ROLL", "REPOSITION"} and not stock_shares:
+    # The stock hedge has its own spread trigger, even within the option spread limit.
+    if action in {"ROLL", "REPOSITION"} and not stock_shares and len(hedge_quotes) == len(rights_to_replace):
         hedge = check.stock_hedge_for_adjustment(
-            legs, replacements, spot, historical_vol, args, excess_liquidity, wings=wings
+            legs, hedge_quotes, spot, historical_vol, args, excess_liquidity, wings=wings
         )
         if hedge is not None:
             hedge_shares, hedge_reasons = hedge
@@ -474,6 +513,18 @@ def propose_trade(legs, spot, historical_vol, args, stock_positions, later_expir
             reasons.extend(hedge_reasons)
             action = "HEDGE"
             replacements = {}
+            replacement_issues = {}
+    for right in replacements:
+        if issue := spread_issue(legs[right]):
+            replacement_issues[right] = f"current strike {legs[right].strike:g} {issue}."
+    if replacement_issues:
+        reasons = [f"{action.title()} skipped because one or more legs cannot be replaced."]
+        action = "NO_TRADE"
+        replacements = {}
+    elif stock_shares:
+        reasons.append(
+            f"existing stock position ({stock_shares:+g} shares) must be closed with the advised option action; do not add to the hedge"
+        )
     return GroupReview(
         spot, historical_vol, action, reasons, stock_shares, hedge_shares,
         replacements, replacement_issues, wings=list(wings),
@@ -530,7 +581,7 @@ async def option_margin_combo(ib, symbol, currency, changes, exchange):
 
 
 def preview_initial_margin(ib, account, symbol, currency, legs, review, stock_positions, args):
-    shares = review.hedge_shares - review.stock_shares
+    shares = review.trade_shares
     if review.replacement_issues or not (review.replacements or shares):
         return
     if review.replacements and shares:
@@ -699,7 +750,7 @@ def review_details(account, symbol, legs, review, rate):
 
     proposed = None
     currency = legs["P"].contract.currency
-    if not review.replacement_issues and (review.replacements or review.stock_shares or review.hedge_shares):
+    if not review.replacement_issues and (review.replacements or review.trade_shares):
         shares = review.hedge_shares
         proposed = position_details(updated, review.spot, rate, shares, changes, review.wings)
         for leg in proposed["legs"]:
@@ -716,7 +767,7 @@ def review_details(account, symbol, legs, review, rate):
         "current": position_details(legs, review.spot, rate, review.stock_shares, {}, review.wings),
         "proposed": proposed,
         "issues": review.replacement_issues,
-        "tradeShares": review.hedge_shares - review.stock_shares,
+        "tradeShares": review.trade_shares,
         "initMarginChange": review.init_margin_change,
         "marginPreviewIssue": review.margin_preview_issue,
         "cashFlow": sum(cash_flows) if cash_flows and len(cash_flows) == len(review.replacements) else None,
@@ -847,7 +898,7 @@ def collect_live(ib, args, progress, publish_positions, *, refresh_positions=Fal
                 stock_positions = stock[(account, symbol, currency)]
                 review = review_group(ib, symbol, legs, group_args, stock_positions,
                                       account=account, wings=wings_by_pair[index], progress=progress, cache=cache)
-                if review.replacements or review.stock_shares or review.hedge_shares:
+                if review.replacements or review.trade_shares:
                     progress(f"Previewing initial margin for {symbol} · {expiry}")
                     preview_initial_margin(ib, account, symbol, group_args.currency, legs, review, stock_positions,
                                            group_args)
@@ -947,7 +998,7 @@ def collect_demo(args, select_rules=None):
         contract = option(right, strike, expiry.strftime("%Y%m%d"))
         return DashboardLeg(contract, -2, delta=delta, theta=-0.047,
                             implied_volatility=volatility, underlying_price=spot,
-                            mid_price=mid, gamma=0.019, vega=0.21)
+                            mid_price=mid, gamma=0.019, vega=0.21, bid=mid - 0.02, ask=mid + 0.02)
 
     def later_expiry(current, target):
         start = check.parse_expiry(current) + timedelta(days=1)
@@ -961,7 +1012,7 @@ def collect_demo(args, select_rules=None):
             else [(204, 0.19), (209, 0.14), (215, 0.09)]
         )
         return [check.ChainQuote(option(right, strike, expiration), delta, -0.035, 0.25,
-                                 mid_price=mid, delta_estimated=True)
+                                 mid_price=mid, delta_estimated=True, bid=mid - 0.02, ask=mid + 0.02)
                 for (strike, delta), mid in zip(strikes, (1.92, 1.15, 0.67))]
 
     legs = {"P": make_leg("P", 165, -0.16, 1.65), "C": make_leg("C", 191, 0.38, 4.65)}
@@ -1657,13 +1708,14 @@ function tradeCopy(group) {
     const side = tradeShares < 0 ? "Sell" : group.current.shares < 0 ? "Buy to cover" : "Buy";
     messages.push(side + ' ' + qty(Math.abs(tradeShares)) + ' ' + escape(group.symbol) + ' shares');
   }
-  if (replacementNeeded) {
-    messages.push(numeric(cashFlow) ? 'Estimated option ' + (cashFlow >= 0 ? "credit" : "debit") +
-      ' <strong>' + num(Math.abs(cashFlow)) + ' ' + escape(currency) + '</strong> at bid/ask mids' :
-      'Option cash flow unavailable · bid/ask mids required for all changed legs');
+  if (Object.keys(issues).length) {
     for (const [right, issue] of Object.entries(issues)) {
       messages.push(rightName(right) + ' replacement unavailable · ' + escape(issue));
     }
+  } else if (replacementNeeded) {
+    messages.push(numeric(cashFlow) ? 'Estimated option ' + (cashFlow >= 0 ? "credit" : "debit") +
+      ' <strong>' + num(Math.abs(cashFlow)) + ' ' + escape(currency) + '</strong> at bid/ask mids' :
+      'Option cash flow unavailable · bid/ask mids required for all changed legs');
   } else if (!tradeShares) {
     messages.push(action.includes("CLOSE_REVIEW") ? "Review the position before closing." :
       reasons.some(reason => reason.includes("delta unavailable")) ? "Option delta data is unavailable for this review." :

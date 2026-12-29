@@ -11,6 +11,87 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import short_strangle_service as service
 
 
+class ProposalQuoteTests(unittest.TestCase):
+    def setUp(self):
+        service.check.activate_ruleset(service.check.shared_rules.DEFAULT_RULESET_PATH)
+        self.args = SimpleNamespace(vol_spike_ratio=1.25, threat_delta=0.35, close_delta=0.45,
+                                    hedge_max_call_delta=0.35, target_delta=0.20)
+        self.legs = {
+            right: service.DashboardLeg(
+                service.check.Option("TEST", "20270115", strike, right, "SMART", currency="USD"),
+                -1, delta=delta, bid=1.9, ask=2.1, mid_price=2,
+            )
+            for right, strike, delta in (("P", 160, -0.25), ("C", 200, 0.38))
+        }
+
+    def quote(self, right, strike, delta, bid, ask, expiry="20270219"):
+        contract = service.check.Option("TEST", expiry, strike, right, "SMART", currency="USD")
+        return service.DashboardChainQuote(
+            contract, delta, -0.08, 0.8, bid=bid, ask=ask, quote_price=3.72,
+            mid_price=service.check.bid_ask_mid(SimpleNamespace(bid=bid, ask=ask)),
+        )
+
+    def propose(self, calls, *, stock=(), refine=None, reposition=False):
+        rule = (service.check.shared_rules.RuleDecision("REPOSITION", (), ("C",)) if reposition else
+                service.check.shared_rules.RuleDecision("ROLL", ("roll both legs",), ("P", "C")))
+        chain = {"P": [self.quote("P", 150, -0.18, 3.9, 4.1)], "C": calls}
+        with patch.object(service.check, "decision", return_value=rule):
+            return service.propose_trade(
+                self.legs, 184, 0.3, self.args, stock, lambda *_: "20270219",
+                lambda right, *_: chain[right], refine,
+            )
+
+    def test_missing_february_call_bid_blocks_entire_roll_even_with_fallback_premium(self):
+        call = self.quote("C", 230, 0.185, None, 4)
+        stock = [SimpleNamespace(position=10)]
+        review = self.propose([call], stock=stock)
+        details = service.review_details("Account", "TEST", self.legs, review, 0.05)
+        self.assertIsNone(details["proposed"])
+        self.assertEqual(details["action"], "NO_TRADE")
+        self.assertIn("2027-02-19 strike 230", details["issues"]["C"])
+        self.assertIn("bid/ask", details["issues"]["C"])
+        self.assertFalse(details["replacementNeeded"])
+        self.assertIsNone(details["cashFlow"])
+        self.assertEqual(details["tradeShares"], 0)
+        self.assertEqual(details["current"]["shares"], 10)
+        ib = MagicMock()
+        service.preview_initial_margin(ib, "Account", "TEST", "USD", self.legs, review, stock, self.args)
+        ib.run.assert_not_called()
+
+    def test_invalid_or_wide_quotes_cannot_be_recommended(self):
+        for bid, ask in [(0, 4), (-1, 4), (3, None), (3, 2), (float("nan"), 4),
+                         (3, float("inf")), (0.75, 1.26)]:
+            with self.subTest(bid=bid, ask=ask):
+                review = self.propose([self.quote("C", 230, 0.185, bid, ask)])
+                self.assertEqual(review.action, "NO_TRADE")
+                self.assertIn("C", review.replacement_issues)
+
+    def test_exactly_fifty_percent_is_eligible_after_filtering_and_delta_refinement(self):
+        wide = self.quote("C", 230, 0.195, 0.75, 1.26)
+        estimated = self.quote("C", 235, 0.19, 1, 1.05)
+        estimated.delta_estimated = True
+        boundary = self.quote("C", 240, 0.18, 0.75, 1.25)
+
+        def refine(quote, spot):
+            if quote is estimated:
+                quote.delta = 0.21
+
+        review = self.propose([wide, estimated, boundary], refine=refine)
+        self.assertEqual(review.action, "ROLL")
+        self.assertIs(review.replacements["C"], boundary)
+        details = service.review_details("Account", "TEST", self.legs, review, 0.05)
+        self.assertEqual(details["cashFlow"], 100)
+
+    def test_only_changed_legs_need_two_sided_quotes(self):
+        self.legs["P"].bid = None
+        call = self.quote("C", 230, 0.185, 3.6, 3.8, expiry="20270115")
+        self.assertEqual(self.propose([call], reposition=True).action, "REPOSITION")
+        self.legs["C"].bid = 1
+        review = self.propose([call], reposition=True)
+        self.assertEqual(review.action, "NO_TRADE")
+        self.assertIn("current strike 200", review.replacement_issues["C"])
+
+
 class ComboSnapshotTests(unittest.TestCase):
     def ruleset_directory(self, entries):
         directory = TemporaryDirectory()

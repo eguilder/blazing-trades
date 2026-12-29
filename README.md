@@ -550,6 +550,13 @@ Use `IB_STRANGLE_SERVICE_CLIENT_ID` to set the dashboard's starting client ID.
   the same decision and strike-selection logic as `short_strangle_spot_check.py`.
   Ruleset snapshots are cached for 15 minutes per combo and ruleset.
   **Reload** fetches fresh data for the selected ruleset in that combo.
+- For a roll or reposition, Panopticon requires a positive bid and an ask at
+  or above the bid on every option it would close or open. The full spread
+  `(ask - bid) / midpoint` must be at most 50%. The service chooses the
+  closest qualifying strike within the delta limit. If any required leg
+  fails, the dashboard shows **NO TRADE** and explains why. Unchanged legs
+  are exempt. The separate stock-only hedge remains available under its
+  existing rules for wide opening spreads.
 - **Combo Premium** shows net extrinsic premium in the contract currency.
   It uses the same per-leg calculation as `ibkr_option_greeks.py` and subtracts
   the extrinsic premium of matching long wings from the short pair’s total.
