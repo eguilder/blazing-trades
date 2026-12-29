@@ -34,7 +34,8 @@ LOGGER = logging.getLogger(__name__)
 PORTFOLIO_WAIT = 20
 RULESET_CACHE_TTL = 15 * 60
 OPTION_MODEL_GRACE = 2.0
-MAX_OPTION_SPREAD = 0.50
+WIDE_OPTION_SPREAD = 0.50
+MAX_ROLL_DTE = 60
 MARGIN_PREVIEW_TIMEOUT = 8
 
 
@@ -177,15 +178,6 @@ def relative_spread(quote) -> float | None:
     return (ask - bid) / ((bid + ask) / 2)
 
 
-def spread_issue(quote) -> str | None:
-    spread = relative_spread(quote)
-    if spread is None:
-        return "has no valid bid/ask quote"
-    if spread > MAX_OPTION_SPREAD and not math.isclose(spread, MAX_OPTION_SPREAD, rel_tol=1e-12):
-        return f"has a bid/ask spread of {spread:.1%} of midpoint, above the {MAX_OPTION_SPREAD:.0%} limit"
-    return None
-
-
 def option_computation(ticker, calculated=None):
     """Read individual fields because IBKR computation ticks may be partial."""
     feeds = [(getattr(ticker, name, None), source) for name, source in (
@@ -293,11 +285,11 @@ class GroupReview:
 
     @property
     def trade_shares(self) -> float:
-        return 0 if self.replacement_issues else self.hedge_shares - self.stock_shares
+        return 0 if self.action == "NO_TRADE" else self.hedge_shares - self.stock_shares
 
     @property
     def action_label(self) -> str:
-        if self.stock_shares and not self.replacement_issues:
+        if self.stock_shares and self.action != "NO_TRADE":
             return f"CLOSE_HEDGE + {self.action}"
         return self.action
 
@@ -447,28 +439,35 @@ def propose_trade(legs, spot, historical_vol, args, stock_positions, later_expir
     if abs(stock_shares) <= 1e-9:
         stock_shares = 0.0
     replacements = {}
-    hedge_quotes = {}
     replacement_issues = {}
     shared_roll_expiry = None
     if action == "ROLL":
-        latest_current_expiry = max(leg.expiry for leg in legs.values())
+        today = date.today()
+        cutoff = today + timedelta(days=MAX_ROLL_DTE)
+        latest = max(check.parse_expiry(leg.expiry) for leg in legs.values())
         target_expiry = None
         if "risk_roll_delta" in check.shared_rules.PARAMETERS:
-            target_expiry = (date.today() + timedelta(days=check.shared_rules.ENTRY_DTE)).strftime("%Y%m%d")
-        shared_roll_expiry = later_expiry(latest_current_expiry, target_expiry)
+            target_expiry = (today + timedelta(days=check.shared_rules.ENTRY_DTE)).strftime("%Y%m%d")
+        if latest < cutoff:
+            shared_roll_expiry = later_expiry(latest.strftime("%Y%m%d"), target_expiry)
+        if not shared_roll_expiry or check.parse_expiry(shared_roll_expiry) > cutoff:
+            reason = (f"Both legs must roll past {latest}. No eligible monthly expiry "
+                      f"fits the {MAX_ROLL_DTE} DTE limit (through {cutoff}).")
+            return GroupReview(spot, historical_vol, "NO_TRADE", [reason], stock_shares, 0,
+                               {}, {}, wings=list(wings))
     for right in rights_to_replace:
         leg = legs[right]
         replacement_expiry = shared_roll_expiry if action == "ROLL" else leg.expiry
-        if not replacement_expiry:
-            replacement_issues[right] = "no eligible monthly expiry"
-            continue
         quotes = replacement_quotes(right, replacement_expiry, spot)
+        if action == "ROLL":
+            quotes = [quote for quote in quotes
+                      if check.normalize_expiry(quote.contract.lastTradeDateOrContractMonth) == shared_roll_expiry]
         target_delta = (
             check.LOW_DELTA_REPLACEMENT_TARGET
             if leg.delta is not None and abs(leg.delta) < check.SINGLE_LEG_KEEP_DELTA_MIN
             else args.target_delta
         )
-        eligible = [quote for quote in quotes if spread_issue(quote) is None]
+        eligible = [quote for quote in quotes if relative_spread(quote) is not None]
         replacement = check.nearest_delta(eligible, right, target_delta)
         if replacement is not None and refine_replacement:
             refine_replacement(replacement, spot)
@@ -480,17 +479,13 @@ def propose_trade(legs, spot, historical_vol, args, stock_positions, later_expir
                     refine_replacement(replacement, spot)
         if replacement is not None:
             replacements[right] = replacement
-            hedge_quotes[right] = replacement
             continue
         closest = check.nearest_delta(quotes, right, target_delta)
-        if closest is not None and (issue := spread_issue(closest)):
+        if closest is not None and relative_spread(closest) is None:
             replacement_issues[right] = (
-                f"{check.parse_expiry(replacement_expiry)} strike {closest.contract.strike:g} {issue}. "
-                f"No strike meets both the delta and {MAX_OPTION_SPREAD:.0%} spread limits."
+                f"{check.parse_expiry(replacement_expiry)} strike {closest.contract.strike:g} has no valid bid/ask quote. "
+                "No other strike within the delta limit has a valid quote."
             )
-            # A wide two-sided market can trigger the existing stock-only hedge.
-            if relative_spread(closest) is not None:
-                hedge_quotes[right] = closest
             continue
         deltas = [quote.abs_delta for quote in quotes if quote.abs_delta is not None]
         if not quotes:
@@ -502,10 +497,9 @@ def propose_trade(legs, spot, historical_vol, args, stock_positions, later_expir
                       f"across {len(quotes)} listed contracts; lowest |delta| {min(deltas):.3f}")
         replacement_issues[right] = detail
     hedge_shares = 0
-    # The stock hedge has its own spread trigger, even within the option spread limit.
-    if action in {"ROLL", "REPOSITION"} and not stock_shares and len(hedge_quotes) == len(rights_to_replace):
+    if action in {"ROLL", "REPOSITION"} and not stock_shares and not replacement_issues:
         hedge = check.stock_hedge_for_adjustment(
-            legs, hedge_quotes, spot, historical_vol, args, excess_liquidity, wings=wings
+            legs, replacements, spot, historical_vol, args, excess_liquidity, wings=wings
         )
         if hedge is not None:
             hedge_shares, hedge_reasons = hedge
@@ -513,10 +507,9 @@ def propose_trade(legs, spot, historical_vol, args, stock_positions, later_expir
             reasons.extend(hedge_reasons)
             action = "HEDGE"
             replacements = {}
-            replacement_issues = {}
     for right in replacements:
-        if issue := spread_issue(legs[right]):
-            replacement_issues[right] = f"current strike {legs[right].strike:g} {issue}."
+        if relative_spread(legs[right]) is None:
+            replacement_issues[right] = f"current strike {legs[right].strike:g} has no valid bid/ask quote."
     if replacement_issues:
         reasons = [f"{action.title()} skipped because one or more legs cannot be replaced."]
         action = "NO_TRADE"
@@ -726,11 +719,19 @@ def combo_key(account, symbol, currency, legs):
 def review_details(account, symbol, legs, review, rate):
     updated = dict(legs)
     cash_flows = []
+    wide_spreads = []
     changes = {}
     for right, quote in review.replacements.items():
         if quote is None:
             continue
         original = legs[right]
+        for side, option in (("Close", original), ("Open", quote)):
+            spread = relative_spread(option)
+            if spread is not None and spread > WIDE_OPTION_SPREAD and not math.isclose(
+                spread, WIDE_OPTION_SPREAD, rel_tol=1e-12
+            ):
+                wide_spreads.append({"side": side, "right": right, "strike": option.contract.strike,
+                                     "spread": spread})
         greeks = getattr(quote, "computation", None)
         updated[right] = DashboardLeg(
             quote.contract, original.quantity, delta=quote.delta, theta=quote.theta,
@@ -771,6 +772,7 @@ def review_details(account, symbol, legs, review, rate):
         "initMarginChange": review.init_margin_change,
         "marginPreviewIssue": review.margin_preview_issue,
         "cashFlow": sum(cash_flows) if cash_flows and len(cash_flows) == len(review.replacements) else None,
+        "wideSpreads": wide_spreads,
         "replacementNeeded": bool(review.replacements),
     }
 
@@ -838,7 +840,25 @@ def match_wings(pairs, long_options):
     return wings
 
 
-def collect_live(ib, args, progress, publish_positions, *, refresh_positions=False, target_combo=None, select_rules=None):
+def resolve_combo(target, candidates, other_combos):
+    """Keep an exact match, or follow a rolled pair only when its successor is unique."""
+    if target in candidates:
+        return target
+    try:
+        parts = json.loads(target)
+    except ValueError:
+        return None
+    if not isinstance(parts, list) or len(parts) != 5:
+        return None
+    scope = parts[:3]  # account, symbol, currency
+    matches = [key for key in candidates if key not in other_combos and json.loads(key)[:3] == scope]
+    if len(matches) != 1:
+        return None
+    return matches[0]
+
+
+def collect_live(ib, args, progress, publish_positions, *, refresh_positions=False, target_combo=None,
+                 select_rules=None, other_combos=()):
     if refresh_positions:
         progress("Requesting current positions from IBKR")
         broker_positions = ib.reqPositions()
@@ -880,12 +900,20 @@ def collect_live(ib, args, progress, publish_positions, *, refresh_positions=Fal
     reviewed = []
     warnings = []
     unpaired = 0
-    for key, options in sorted(option_groups.items()):
+    pairs_by_group = {key: list(option_pairs(options)) for key, options in sorted(option_groups.items())}
+    if target_combo is not None:
+        candidates = [combo_key(key[0], symbol, key[2], legs)
+                      for key, pairs in pairs_by_group.items() for symbol, _, legs in pairs]
+        target_combo = resolve_combo(target_combo, candidates, other_combos)
+        if target_combo is None:
+            warnings.append("Could not identify a unique current pair for this panel. "
+                            "Use Refresh positions to update the portfolio.")
+            return {"positions": [], "reviews": [], "warnings": warnings, "unpaired": 0}, []
+    for key, pairs in pairs_by_group.items():
         account, _, currency, _, _ = key
-        pairs = list(option_pairs(options))
         wings_by_pair = match_wings(pairs, long_options.get(key, ()))
         if target_combo is None:
-            unpaired += len(options) - 2 * len(pairs)
+            unpaired += len(option_groups[key]) - 2 * len(pairs)
         for index, (symbol, expiry, legs) in enumerate(pairs):
             combo = combo_key(account, symbol, currency, legs)
             if target_combo is not None and combo != target_combo:
@@ -1062,7 +1090,7 @@ def create_app(args):
         with lock:
             update_state(positionsPreview=rows)
 
-    def live_snapshot(config, target_combo, select_rules):
+    def live_snapshot(config, target_combo, select_rules, other_combos):
         nonlocal ib
         if ib is None:
             ib = check.IB()
@@ -1082,7 +1110,7 @@ def create_app(args):
             try:
                 snapshot, reviewed = collect_live(ib, config, progress, publish_positions,
                                                   refresh_positions=reusing_session, target_combo=target_combo,
-                                                  select_rules=select_rules)
+                                                  select_rules=select_rules, other_combos=other_combos)
                 excess_liquidity = account_excess_liquidity(ib, config.account)
                 if not ib.isConnected():
                     raise ConnectionError("IBKR disconnected during the refresh.")
@@ -1092,7 +1120,7 @@ def create_app(args):
                     raise
                 progress("IBKR connection dropped · retrying refresh")
 
-    def refresh(key, path, filename, target_combo, rulesets, selections):
+    def refresh(key, path, filename, target_combo, rulesets, selections, other_combos):
         started = time.monotonic()
         cache_key = (target_combo, key) if selections is None else (target_combo, key, True)
         try:
@@ -1124,7 +1152,10 @@ def create_app(args):
                     snapshot["positions"] = []
                     snapshot["reviews"] = [group for group in snapshot["reviews"] if group["comboKey"] == target_combo]
             else:
-                snapshot, reviewed, excess_liquidity = live_snapshot(config, target_combo, selector)
+                snapshot, reviewed, excess_liquidity = live_snapshot(config, target_combo, selector, other_combos)
+            # The response identifies the requested panel. Cache the fresh review under its live contracts.
+            if target_combo is not None and snapshot["reviews"]:
+                cache_key = (snapshot["reviews"][0]["comboKey"], key)
             missing = missing_premiums(reviewed)
             data = dict(status="ready", message="", snapshot=snapshot, snapshotRuleset=filename,
                         snapshotRulesetKey=key,
@@ -1145,6 +1176,10 @@ def create_app(args):
                                   "retryingPremiums": bool(panel_missing)}
                     entries[(group["comboKey"], panel_key)] = (expires_at, panel_data)
             with lock:
+                if target_combo is not None and (not snapshot["reviews"] or cache_key[0] != target_combo):
+                    for scope in list(snapshots):
+                        if scope[0] == target_combo:
+                            del snapshots[scope]
                 if target_combo is None or snapshot["reviews"]:
                     snapshots.update(entries)
                 update_state(**data, cached=False, excessLiquidity=excess_liquidity)
@@ -1306,6 +1341,9 @@ def create_app(args):
             target_combo = payload.get("comboKey")
             if target_combo is not None and (not isinstance(target_combo, str) or not target_combo):
                 return jsonify(error="Invalid combo selection."), 400
+            other_combos = payload.get("otherComboKeys", [])
+            if not isinstance(other_combos, list) or not all(isinstance(item, str) for item in other_combos):
+                return jsonify(error="Invalid combo list."), 400
             selections = None
             if target_combo is None and "ruleset" not in payload:
                 selections = payload.get("comboRulesets", {})
@@ -1345,7 +1383,8 @@ def create_app(args):
                     worker_thread = threading.Thread(target=run_worker, args=(worker_loop,),
                                                      name="portfolio-refresh", daemon=True)
                     worker_thread.start()
-                worker_loop.call_soon_threadsafe(jobs.put_nowait, (key, path, filename, target_combo, rulesets, selections))
+                worker_loop.call_soon_threadsafe(jobs.put_nowait, (key, path, filename, target_combo, rulesets,
+                                                                 selections, set(other_combos)))
             elif request.method == "POST":
                 LOGGER.debug("Refresh already running for %s", state["ruleset"])
             return jsonify(**state, **catalog)
@@ -1532,7 +1571,7 @@ PAGE = r"""<!doctype html>
   .panels { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 15px; align-items: stretch; }
   .card { min-width: 0; border-top-color: #476480; overflow: hidden; }
   .card.proposed { border-top-color: #458470; }
-  .card.proposed[aria-busy="true"] { opacity: .5; filter: grayscale(1); }
+  .card[aria-busy="true"] { opacity: .5; filter: grayscale(1); }
   .card.is-collapsed { align-self: start; }
   .card-head { flex-wrap: wrap; }
   .card-head .card-tags { margin-inline-start: auto; flex-wrap: wrap; gap: 6px; }
@@ -1580,6 +1619,8 @@ PAGE = r"""<!doctype html>
   .action-copy ul { padding-left: 18px; margin: 6px 0 0; }
   .action-copy li + li { margin-top: 4px; }
   .action-copy p + p { margin-top: 5px; }
+  .spread-warning { display: block; padding: 7px 10px; color: var(--amber); background: #30251c;
+    border-left: 3px solid var(--amber); border-radius: 4px; }
   .empty { color: var(--muted); padding: 26px 18px; }
   .empty .action-copy { border-top: 0; padding-top: 0; }
   .model-note { color: var(--dim); font-size: 12px; padding: 11px 1px; }
@@ -1694,7 +1735,7 @@ function expiries(group) {
 }
 
 function tradeCopy(group) {
-  const {account, tradeShares, replacementNeeded, cashFlow, currency, issues, action, reasons,
+  const {account, tradeShares, replacementNeeded, cashFlow, currency, wideSpreads = [], issues, action, reasons,
     initMarginChange, marginPreviewIssue} = group;
   const messages = [];
   if (tradeShares || replacementNeeded) {
@@ -1716,6 +1757,15 @@ function tradeCopy(group) {
     messages.push(numeric(cashFlow) ? 'Estimated option ' + (cashFlow >= 0 ? "credit" : "debit") +
       ' <strong>' + num(Math.abs(cashFlow)) + ' ' + escape(currency) + '</strong> at bid/ask mids' :
       'Option cash flow unavailable · bid/ask mids required for all changed legs');
+    if (wideSpreads.length) {
+      const legs = wideSpreads.map(({side, strike, right, spread}) =>
+        escape(side) + ' ' + strikePrice(strike) + ' ' + rightName(right).toLowerCase() +
+        ' (' + percent(spread) + ' of midpoint)');
+      const impact = cashFlow > 0 ? 'The actual credit may be lower.' :
+        cashFlow < 0 ? 'The actual debit may be higher.' : 'You may receive less or pay more than the midpoint estimate.';
+      messages.push('<span class="spread-warning"><b>Wide bid/ask spread' + (legs.length > 1 ? 's' : '') +
+        '</b> · ' + legs.join(' · ') + '. ' + impact + '</span>');
+    }
   } else if (!tradeShares) {
     messages.push(action.includes("CLOSE_REVIEW") ? "Review the position before closing." :
       reasons.some(reason => reason.includes("delta unavailable")) ? "Option delta data is unavailable for this review." :
@@ -1766,9 +1816,20 @@ function addComboCharts(block, {current, proposed, spot}) {
 
 function updateCombo(index, block) {
   const previous = $("review").querySelector('.strangle-block[data-position="' + index + '"]');
-  const openPanel = [":current", ":proposed"].some(suffix => block.key + suffix === maximizedPanel)
-    ? maximizedPanel : undefined;
+  const oldKey = blocks[index].key;
+  const suffix = [":current", ":proposed"].find(view => oldKey + view === maximizedPanel);
+  const openPanel = suffix && block.key + suffix;
   if (openPanel) positionOverlay.restore(false);
+  if (oldKey !== block.key) {
+    panelResults.delete(oldKey);
+    if (comboSelections.delete(oldKey)) comboSelections.set(block.key, block.ruleset);
+    if (collapsedCombos.delete(oldKey)) collapsedCombos.add(block.key);
+    for (const view of [":current", ":proposed"]) {
+      if (collapsedPanels.delete(oldKey + view)) collapsedPanels.add(block.key + view);
+    }
+  }
+  snapshot.reviews[index] = block.group;
+  panelResults.set(block.key, block);
   charts = charts.filter(({canvas}) => !previous.contains(canvas));
   previous.insertAdjacentHTML("afterend", renderBlock(block, index));
   const replacement = previous.nextElementSibling;
@@ -1818,7 +1879,8 @@ function renderBlock({group, ruleset, result}, index) {
     'aria-controls="' + contentId + '" aria-expanded="' + !collapsed + '" aria-label="' + toggleLabel +
     '" title="' + toggleLabel + '">' + (collapsed ? '+' : '−') + '</button></div></header>';
   return '<section class="strangle-block' + (collapsed ? ' combo-collapsed' : '') + '" data-position="' + index +
-    '">' + heading + '<div class="combo-content" id="' + contentId + '"><div class="panels">' +
+    '">' + heading + '<div class="notice warning" data-panel-error role="status" hidden></div>' +
+    '<div class="combo-content" id="' + contentId + '"><div class="panels">' +
     card("Current position", group, current, false, index) + card("Proposed trade", group, proposed, true, index) +
     '</div>' + (current.shares && snapshot.reviews.filter(other => other.account === account &&
       other.symbol === symbol && other.currency === currency).length > 1 ?
@@ -2088,10 +2150,12 @@ function setPortfolioBusy(busy) {
   for (const control of $("review").querySelectorAll("[data-ruleset], [data-reload]")) control.disabled = busy;
   for (const block of $("review").querySelectorAll(".strangle-block")) {
     const isPending = busy && blocks[Number(block.dataset.position)].key === pendingCombo;
-    block.querySelector(".card.proposed")?.setAttribute("aria-busy", String(isPending));
+    block.querySelector("[data-reload]").textContent = isPending ? "Reloading…" : "Reload";
+    if (isPending) block.querySelector("[data-panel-error]").hidden = true;
+    for (const card of block.querySelectorAll(".card")) card.setAttribute("aria-busy", String(isPending));
   }
-  $("overlay-content").querySelector(".card.proposed")?.setAttribute("aria-busy",
-    String(Boolean(busy && pendingCombo && maximizedPanel === pendingCombo + ":proposed")));
+  $("overlay-content").querySelector(".card")?.setAttribute("aria-busy",
+    String(Boolean(busy && pendingCombo && maximizedPanel?.startsWith(pendingCombo + ":"))));
 }
 
 async function load(action, ruleset, comboKey, waitForUpdate = false) {
@@ -2108,7 +2172,8 @@ async function load(action, ruleset, comboKey, waitForUpdate = false) {
     const url = waitForUpdate ? "/api/portfolio?after=" + revision : "/api/portfolio";
     const response = await fetch(url, action ?
       {method: "POST", headers: {"X-Dashboard-Refresh": "1", "Content-Type": "application/json"},
-       body: JSON.stringify(comboKey ? {ruleset, action, comboKey} :
+       body: JSON.stringify(comboKey ? {ruleset, action, comboKey,
+         otherComboKeys: blocks.map(block => block.key).filter(key => key !== comboKey)} :
          {action, comboRulesets: Object.fromEntries(comboSelections)})} : {});
     const state = await response.json();
     if (!response.ok) throw new Error(state.error || "Portfolio request failed.");
@@ -2143,19 +2208,15 @@ async function load(action, ruleset, comboKey, waitForUpdate = false) {
         }
         showPortfolio(snapshot);
       } else {
-        const index = blocks.findIndex(block => block.key === key);
-        const group = state.snapshot.reviews.find(group => group.comboKey === key);
+        const [group] = state.snapshot.reviews;
+        // A premium retry can arrive after the panel has already adopted the new contracts.
+        const index = blocks.findIndex(block => block.key === key || block.key === group?.comboKey);
         if (index >= 0 && group) {
-          const block = {key, group, ruleset: result.ruleset, result};
-          panelResults.set(key, block);
-          if (key === pendingCombo && result.ruleset === pendingSelection) comboSelections.set(key, result.ruleset);
+          const block = {key: group.comboKey, group, ruleset: result.ruleset, result};
+          if (key === pendingCombo && result.ruleset === pendingSelection) comboSelections.set(block.key, result.ruleset);
           updateCombo(index, block);
         } else if (index >= 0) {
-          restoreRulesetSelection(key);
-          $("notice").hidden = false;
-          $("notice").classList.add("warning");
-          $("notice").textContent = state.snapshot.warnings.join(" ") ||
-            "The selected ruleset did not return a review for this strangle.";
+          showPanelError(key, state.snapshot.warnings.join(" ") || "No current review was returned for this pair.");
         }
       }
       renderedAt = state.updatedAt;
@@ -2168,7 +2229,7 @@ async function load(action, ruleset, comboKey, waitForUpdate = false) {
     } else if (state.status === "loading") {
       next = () => load(undefined, undefined, undefined, true);
     } else {
-      if (state.status === "error") restoreRulesetSelection();
+      if (state.status === "error") showPanelError(pendingCombo, state.message);
       if (state.retryingPremiums && !$("positions-workspace").hidden) watchPremiums();
     }
   } catch (error) {
@@ -2176,7 +2237,7 @@ async function load(action, ruleset, comboKey, waitForUpdate = false) {
     $("notice").classList.remove("warning");
     $("notice").classList.add("error");
     $("notice").textContent = error.message || "Could not reach the portfolio service. Refresh to retry.";
-    restoreRulesetSelection();
+    showPanelError(pendingCombo, $("notice").textContent);
   } finally {
     if (!next) pendingCombo = pendingSelection = undefined;
     loadingPortfolio = false;
@@ -2185,11 +2246,14 @@ async function load(action, ruleset, comboKey, waitForUpdate = false) {
   }
 }
 
-function restoreRulesetSelection(key = pendingCombo) {
+function showPanelError(key, message) {
   const index = blocks.findIndex(block => block.key === key);
   if (index < 0) return;
-  $("review").querySelector('.strangle-block[data-position="' + index + '"] [data-ruleset]').value =
-    blocks[index].ruleset;
+  const panel = $("review").querySelector('.strangle-block[data-position="' + index + '"]');
+  panel.querySelector("[data-ruleset]").value = blocks[index].ruleset;
+  const error = panel.querySelector("[data-panel-error]");
+  error.textContent = message + " Showing the previous snapshot.";
+  error.hidden = false;
 }
 
 function showPortfolioStatus(state) {

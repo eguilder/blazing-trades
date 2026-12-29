@@ -14,6 +14,9 @@ import short_strangle_service as service
 class ProposalQuoteTests(unittest.TestCase):
     def setUp(self):
         service.check.activate_ruleset(service.check.shared_rules.DEFAULT_RULESET_PATH)
+        self.clock = self.enterContext(patch.object(service, "date", wraps=date))
+        self.enterContext(patch.object(service.check, "date", self.clock))
+        self.clock.today.return_value = date(2026, 12, 29)
         self.args = SimpleNamespace(vol_spike_ratio=1.25, threat_delta=0.35, close_delta=0.45,
                                     hedge_max_call_delta=0.35, target_delta=0.20)
         self.legs = {
@@ -41,6 +44,45 @@ class ProposalQuoteTests(unittest.TestCase):
                 lambda right, *_: chain[right], refine,
             )
 
+    def test_mixed_expiries_cannot_force_a_roll_past_60_dte(self):
+        self.legs["P"].contract.lastTradeDateOrContractMonth = "20270319"
+        self.legs["P"].delta = -0.366
+        self.legs["C"].delta = 0.091
+        later_expiry = MagicMock(return_value="20270617")
+        quotes = MagicMock()
+        review = service.propose_trade(self.legs, 181.58, 1.173, self.args, [SimpleNamespace(position=10)],
+                                       later_expiry, quotes)
+        details = service.review_details("Account", "TEST", self.legs, review, 0.05)
+        self.assertEqual(details["action"], "NO_TRADE")
+        self.assertIsNone(details["proposed"])
+        self.assertEqual(details["tradeShares"], 0)
+        self.assertIn("60 DTE", details["reasons"][0])
+        self.assertIn("2027-02-27", details["reasons"][0])
+        later_expiry.assert_not_called()
+        quotes.assert_not_called()
+
+    def test_roll_allows_60_dte_but_rejects_61_before_quoting(self):
+        self.clock.today.return_value = date(2026, 12, 21)
+        call = self.quote("C", 230, 0.185, 3.6, 3.8)
+        review = self.propose([call])
+        self.assertEqual(review.action, "ROLL")
+        self.assertEqual(set(review.replacements), {"P", "C"})
+
+        self.clock.today.return_value = date(2026, 12, 20)
+        quotes = MagicMock()
+        rule = service.check.shared_rules.RuleDecision("ROLL", (), ("P", "C"))
+        with patch.object(service.check, "decision", return_value=rule):
+            review = service.propose_trade(self.legs, 184, 0.3, self.args, (), lambda *_: "20270219", quotes)
+        self.assertEqual(review.action, "NO_TRADE")
+        self.assertIn("60 DTE", review.reasons[0])
+        quotes.assert_not_called()
+
+    def test_roll_ignores_contracts_outside_the_requested_expiry(self):
+        call = self.quote("C", 230, 0.185, 3.6, 3.8, expiry="20270617")
+        review = self.propose([call])
+        self.assertEqual(review.action, "NO_TRADE")
+        self.assertIn("C", review.replacement_issues)
+
     def test_missing_february_call_bid_blocks_entire_roll_even_with_fallback_premium(self):
         call = self.quote("C", 230, 0.185, None, 4)
         stock = [SimpleNamespace(position=10)]
@@ -58,16 +100,31 @@ class ProposalQuoteTests(unittest.TestCase):
         service.preview_initial_margin(ib, "Account", "TEST", "USD", self.legs, review, stock, self.args)
         ib.run.assert_not_called()
 
-    def test_invalid_or_wide_quotes_cannot_be_recommended(self):
+    def test_invalid_quotes_cannot_be_recommended(self):
         for bid, ask in [(0, 4), (-1, 4), (3, None), (3, 2), (float("nan"), 4),
-                         (3, float("inf")), (0.75, 1.26)]:
+                         (3, float("inf"))]:
             with self.subTest(bid=bid, ask=ask):
                 review = self.propose([self.quote("C", 230, 0.185, bid, ask)])
                 self.assertEqual(review.action, "NO_TRADE")
                 self.assertIn("C", review.replacement_issues)
 
-    def test_exactly_fifty_percent_is_eligible_after_filtering_and_delta_refinement(self):
-        wide = self.quote("C", 230, 0.195, 0.75, 1.26)
+    def test_wide_spreads_warn_without_displacing_the_closest_delta(self):
+        self.legs["C"].bid, self.legs["C"].ask = 1, 3
+        wide = self.quote("C", 230, 0.195, 1, 7)
+        narrow = self.quote("C", 235, 0.19, 3.9, 4.1)
+        review = self.propose([wide, narrow])
+        self.assertIs(review.replacements["C"], wide)
+        details = service.review_details("Account", "TEST", self.legs, review, 0.05)
+        self.assertEqual(details["action"], "ROLL")
+        self.assertIsNotNone(details["proposed"])
+        self.assertEqual(details["cashFlow"], 400)
+        self.assertEqual(details["wideSpreads"], [
+            {"side": "Close", "right": "C", "strike": 200, "spread": 1.0},
+            {"side": "Open", "right": "C", "strike": 230, "spread": 1.5},
+        ])
+
+    def test_exactly_fifty_percent_has_no_warning_after_delta_refinement(self):
+        no_bid = self.quote("C", 230, 0.195, 0, 1.26)
         estimated = self.quote("C", 235, 0.19, 1, 1.05)
         estimated.delta_estimated = True
         boundary = self.quote("C", 240, 0.18, 0.75, 1.25)
@@ -76,23 +133,37 @@ class ProposalQuoteTests(unittest.TestCase):
             if quote is estimated:
                 quote.delta = 0.21
 
-        review = self.propose([wide, estimated, boundary], refine=refine)
+        review = self.propose([no_bid, estimated, boundary], refine=refine)
         self.assertEqual(review.action, "ROLL")
         self.assertIs(review.replacements["C"], boundary)
         details = service.review_details("Account", "TEST", self.legs, review, 0.05)
         self.assertEqual(details["cashFlow"], 100)
+        self.assertEqual(details["wideSpreads"], [])
 
     def test_only_changed_legs_need_two_sided_quotes(self):
         self.legs["P"].bid = None
         call = self.quote("C", 230, 0.185, 3.6, 3.8, expiry="20270115")
         self.assertEqual(self.propose([call], reposition=True).action, "REPOSITION")
-        self.legs["C"].bid = 1
+        self.legs["C"].bid = 0
         review = self.propose([call], reposition=True)
         self.assertEqual(review.action, "NO_TRADE")
         self.assertIn("current strike 200", review.replacement_issues["C"])
 
 
 class ComboSnapshotTests(unittest.TestCase):
+    def test_rolled_pair_must_be_unique_in_the_same_account_symbol_and_currency(self):
+        def key(strike, account="Account", symbol="QLYS", currency="USD"):
+            return json.dumps([account, symbol, currency, [1, "P", "2027-01-15", strike],
+                               [2, "C", "2027-01-15", 270]])
+
+        old, new, other = key(210), key(200), key(190)
+        unrelated = [key(200, account="Other"), key(200, symbol="TEST"), key(200, currency="EUR")]
+        self.assertEqual(service.resolve_combo(old, [new, old], set()), old)
+        self.assertIsNone(service.resolve_combo(old, unrelated, set()))
+        self.assertIsNone(service.resolve_combo(old, [new, other], set()))
+        self.assertIsNone(service.resolve_combo(old, [other], {other}))
+        self.assertEqual(service.resolve_combo(old, [new, other, *unrelated], {other}), new)
+
     def ruleset_directory(self, entries):
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -229,9 +300,10 @@ class ComboSnapshotTests(unittest.TestCase):
             self.addCleanup(app.extensions["stop_portfolio_worker"])
             client = app.test_client()
 
-            def request(action, ruleset, combo=None):
+            def request(action, ruleset, combo=None, others=()):
                 response = client.post("/api/portfolio", headers={"X-Dashboard-Refresh": "1"},
-                                       json={"action": action, "ruleset": ruleset, "comboKey": combo})
+                                       json={"action": action, "ruleset": ruleset, "comboKey": combo,
+                                             "otherComboKeys": others})
                 self.assertEqual(response.status_code, 200)
                 state = response.get_json()
                 for _ in range(3):
@@ -268,6 +340,37 @@ class ComboSnapshotTests(unittest.TestCase):
             self.assertEqual(request("select", alternate, first)["updatedAt"], refreshed["updatedAt"])
             self.assertTrue(request("select", default, first)["cached"])
             self.assertEqual(review_group.call_count, 5)
+
+            # The first pair rolled while the dashboard was open. The other panel stays put.
+            for index, strike in [(0, 75), (2, 105)]:
+                contract = positions[index].contract
+                contract.conId += 100
+                contract.strike = strike
+                contract.lastTradeDateOrContractMonth = "20270319"
+
+            def repriced(ib, symbol, legs, args, stock, **kwargs):
+                self.assertEqual(args.target_delta, 0.25)
+                replacement = service.DashboardChainQuote(
+                    service.check.Option(symbol, "20270319", 115, "C", "SMART", currency="USD"),
+                    0.24, -0.1, 0.3, mid_price=2)
+                return service.GroupReview(102, 0.3, "REPOSITION", [], 0, 0, {"C": replacement}, {})
+
+            review_group.side_effect = repriced
+            with patch.object(service, "preview_initial_margin"):
+                rolled = request("reload", alternate, first, [second])
+            group, = rolled["snapshot"]["reviews"]
+            self.assertFalse(rolled["cached"])
+            self.assertNotEqual(group["comboKey"], first)
+            self.assertEqual(group["spot"], 102)
+            self.assertEqual([leg["strike"] for leg in group["current"]["legs"]], [75, 105])
+            self.assertEqual([leg["strike"] for leg in group["proposed"]["legs"]], [75, 115])
+            self.assertTrue(request("select", alternate, group["comboKey"])["cached"])
+            self.assertEqual(request("select", alternate, second)["snapshot"], second_snapshot["snapshot"])
+            ib.reqPositions.return_value = [positions[1], positions[3]]
+            closed = request("reload", alternate, group["comboKey"], [second])
+            self.assertEqual(closed["snapshot"]["reviews"], [])
+            self.assertIn("Refresh positions", closed["snapshot"]["warnings"][0])
+            self.assertEqual(review_group.call_count, 6)
 
     def test_roster_reviews_with_first_ticker_match_and_keeps_manual_selection(self):
         default = "short_strangle_rules.json"

@@ -549,14 +549,25 @@ Use `IB_STRANGLE_SERVICE_CLIENT_ID` to set the dashboard's starting client ID.
   choices carry through **Refresh positions**. The selector changes the proposed trade for that block using
   the same decision and strike-selection logic as `short_strangle_spot_check.py`.
   Ruleset snapshots are cached for 15 minutes per combo and ruleset.
-  **Reload** fetches fresh data for the selected ruleset in that combo.
+  **Reload** requests current IBKR positions and prices, then refreshes the
+  spot price, current position and proposed trade together using the selected
+  ruleset. If the contracts changed, the panel follows a unique replacement
+  pair for the same account, symbol and currency, excluding pairs already
+  shown in other panels. If the match is unclear, a warning appears above
+  the previous snapshot. Use **Refresh positions** to rebuild the list.
+- Panopticon limits rolls to **60 calendar days from the review date**.
+  Both legs must move to the same monthly expiry after the later of their
+  current expiries. If no eligible expiry fits, the dashboard shows **NO TRADE**
+  and the cutoff date. Same-expiry repositioning is unchanged.
 - For a roll or reposition, Panopticon requires a positive bid and an ask at
-  or above the bid on every option it would close or open. The full spread
-  `(ask - bid) / midpoint` must be at most 50%. The service chooses the
-  closest qualifying strike within the delta limit. If any required leg
-  fails, the dashboard shows **NO TRADE** and explains why. Unchanged legs
-  are exempt. The separate stock-only hedge remains available under its
-  existing rules for wide opening spreads.
+  or above the bid on every option it would close or open. It chooses the
+  closest quoted strike within the delta limit regardless of spread width.
+  If a required leg lacks a valid quote, the dashboard shows **NO TRADE**
+  and explains why. Unchanged legs are exempt.
+- When `(ask - bid) / midpoint` exceeds 50% on a changed leg, an amber
+  warning below the estimate identifies the leg and its spread. The actual
+  credit may be lower or the debit higher. The separate stock-only hedge
+  remains available under its existing rules for wide opening spreads.
 - **Combo Premium** shows net extrinsic premium in the contract currency.
   It uses the same per-leg calculation as `ibkr_option_greeks.py` and subtracts
   the extrinsic premium of matching long wings from the short pair’s total.
