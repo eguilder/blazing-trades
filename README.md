@@ -7,36 +7,36 @@ A collection of tools for downloading IBKR market data, inspecting option positi
 ## Project structure
 
 ```text
-├── ibkr_historical.py                   # Download IBKR historical stock candles
-├── ibkr_option_greeks.py                # Summarize IBKR option positions and Greeks
-├── max_pain_ibkr.py                     # Calculate monthly option max pain
-├── greeks_service.py                    # Serve option Greeks for the DeGiro overlay
-├── DeGiro-Greeks-Overlay-1.0.user.js     # Show Greeks on the DeGiro portfolio page
-├── DeGiro-Options-Month-Buttons.user.js  # Filter DeGiro options by expiration month
-├── opex_spot.py                         # Build the monthly expiration study CSV
-├── opex_spot.html                       # Explore expiration ranges and implied moves
-├── opex_study_results.csv               # Example input for the OPEX dashboard
-├── short_strangle_spot_check.py         # Review current short strangles through IBKR
-├── short_strangle_service.py            # Run Panopticon for IBKR positions and ruleset backtests
-├── templates/                           # Panopticon HTML templates and static assets
-├── short_strangle_rules.py              # Load shared rules and classify positions
-├── short_strangle_backtest.py           # Run the daily OHLC backtest in the terminal
-├── short_strangle_monte_carlo.py        # Search for cost-aware backtest rulesets
-├── csp_wheel_backtest.py                # Model cash-secured puts and assignments from daily bars
-├── csp_wheel_monte_carlo.py             # Fit a CSP ruleset to historical data
-├── csp_wheel_spot_check.py              # Review current CSP positions through IBKR
-├── pl_report.py                         # Report realized P&L from broker CSV exports
+├── csp_wheel_backtest.py                  # Model cash-secured puts and assignments from daily bars
+├── csp_wheel_monte_carlo.py               # Fit a CSP ruleset to historical data
+├── csp_wheel_spot_check.py                # Review current CSP positions through IBKR
 ├── data/
-│   ├── short_strangle_rules.json        # Default short-strangle rules
-│   └── csp_wheel_rules.json             # Default CSP rules
+│   ├── csp_wheel_rules.json               # Default CSP rules
+│   └── short_strangle_rules.json          # Default short-strangle rules
+├── DeGiro-Greeks-Overlay-1.0.user.js      # Show Greeks on the DeGiro portfolio page
+├── DeGiro-Options-Month-Buttons.user.js   # Filter DeGiro options by expiration month
+├── greeks_service.py                      # Serve option Greeks for the DeGiro overlay
+├── ibkr_historical.py                     # Download IBKR historical stock candles
+├── ibkr_option_greeks.py                  # Summarize IBKR option positions and Greeks
+├── max_pain_ibkr.py                       # Calculate monthly option max pain
+├── opex_spot.html                         # Explore expiration ranges and implied moves
+├── opex_spot.py                           # Build the monthly expiration study CSV
+├── opex_study_results.csv                 # Example input for the OPEX dashboard
 ├── pine/
-│   └── agq_csp_simulator.pine           # TradingView source for the CSP strategy rules
-├── tests/
-│   ├── test_premium_calculation.py      # Premium signs, intrinsic value, and scaling
-│   ├── test_short_strangle_backtest.py  # Pricing, strike selection, and reporting
-│   └── test_short_strangle_spot_check.py # Decisions, estimates, and position grouping
-├── requirements.txt                    # Shared Python dependencies
-└── README.md
+│   └── agq_csp_simulator.pine             # TradingView source for the CSP strategy rules
+├── pl_report.py                           # Report realized P&L from broker CSV exports
+├── README.md
+├── requirements.txt                       # Shared Python dependencies
+├── short_strangle_backtest.py             # Run the daily OHLC backtest in the terminal
+├── short_strangle_monte_carlo.py          # Search for cost-aware backtest rulesets
+├── short_strangle_rules.py                # Load shared rules and classify positions
+├── short_strangle_service.py              # Run Panopticon for IBKR positions and ruleset backtests
+├── short_strangle_spot_check.py           # Review current short strangles through IBKR
+├── templates/                             # Panopticon HTML templates and static assets
+└── tests/
+    ├── test_premium_calculation.py        # Premium signs, intrinsic value, and scaling
+    ├── test_short_strangle_backtest.py    # Pricing, strike selection, and reporting
+    └── test_short_strangle_spot_check.py  # Decisions, estimates, and position grouping
 ```
 
 ## IBKR workflow
