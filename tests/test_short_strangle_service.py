@@ -1,6 +1,8 @@
 import argparse
 import asyncio
 import json
+import os
+import re
 import unittest
 from datetime import date, timedelta
 from pathlib import Path
@@ -9,6 +11,45 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import short_strangle_service as service
+
+
+class DashboardTemplateTests(unittest.TestCase):
+    def setUp(self):
+        self.app = service.create_app(SimpleNamespace(ruleset=service.check.shared_rules.DEFAULT_RULESET_PATH))
+        self.addCleanup(self.app.extensions["stop_portfolio_worker"])
+        self.client = self.app.test_client()
+
+    def test_pages_load_external_assets_and_shared_overlay(self):
+        for path in ("/", "/backtest"):
+            with self.subTest(path=path):
+                response = self.client.get(path)
+                self.assertEqual(response.status_code, 200)
+                html = response.get_data(as_text=True)
+                self.assertEqual(html.count('id="panel-overlay"'), 1)
+                self.assertNotIn("<style>", html)
+                self.assertNotIn("<script>", html)
+                if path == "/backtest":
+                    self.assertEqual(response.headers["Content-Security-Policy"], "frame-ancestors 'self'")
+                assets = re.findall(r'(?:src|href)="(/[^"]+)"', html)
+                self.assertIn("/static/shared.css", assets)
+                self.assertIn("/static/panel-overlay.js", assets)
+                for url in assets:
+                    with self.client.get(url) as asset:
+                        self.assertEqual(asset.status_code, 200, url)
+                        self.assertTrue(asset.cache_control.no_store, url)
+                        self.assertNotEqual(asset.mimetype, "text/html", url)
+
+    def test_html_edits_are_visible_without_restarting(self):
+        with TemporaryDirectory() as folder:
+            self.app.template_folder = folder
+            page = Path(folder) / "panopticon.html"
+            page.write_text("Original", encoding="utf-8")
+            self.assertEqual(self.client.get("/").text, "Original")
+            page.write_text("Updated", encoding="utf-8")
+            # Force distinct timestamps even on filesystems with coarse resolution.
+            modified = page.stat().st_mtime + 2
+            os.utime(page, (modified, modified))
+            self.assertEqual(self.client.get("/").text, "Updated")
 
 
 class MultiLegTests(unittest.TestCase):

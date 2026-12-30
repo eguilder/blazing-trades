@@ -18,6 +18,7 @@ A collection of tools for downloading IBKR market data, inspecting option positi
 ├── opex_study_results.csv               # Example input for the OPEX dashboard
 ├── short_strangle_spot_check.py         # Review current short strangles through IBKR
 ├── short_strangle_service.py            # Run Panopticon for IBKR positions and ruleset backtests
+├── templates/                           # Panopticon HTML templates and static assets
 ├── short_strangle_rules.py              # Load shared rules and classify positions
 ├── short_strangle_backtest.py           # Run the daily OHLC backtest in the terminal
 ├── short_strangle_monte_carlo.py        # Search for cost-aware backtest rulesets
@@ -538,6 +539,17 @@ py -3 .\short_strangle_service.py --debug
 Open [Positions](http://127.0.0.1:8088/) or go directly to
 [Backtest](http://127.0.0.1:8088/#backtest). The web server binds to
 `127.0.0.1` and runs until you stop it with Ctrl+C.
+
+For cosmetic changes, start the service with `--demo`, edit the files below,
+and refresh the browser with Ctrl+R. HTML, CSS and JavaScript changes take
+effect without restarting Python. The panel’s **Reload** button refreshes
+position data only.
+
+| View | HTML in `templates/` | Styles and scripts in `templates/static/` |
+|---|---|---|
+| Positions and dials | `panopticon.html` | `panopticon.css`, `panopticon.js` |
+| Backtest | `panopticon_backtest.html` | `backtest.css`, `backtest.js`, `backtest-charts.js`, `backtest-dashboard.js` |
+| Shared theme and maximize dialog | `_panel_overlay.html` | `shared.css`, `panel-overlay.js` |
 
 | Option | Default | Purpose |
 |---|---|---|

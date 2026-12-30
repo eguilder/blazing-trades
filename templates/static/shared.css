@@ -1,0 +1,23 @@
+:root {
+  color-scheme: dark;
+  --bg: #0c1119; --panel: #131b27; --inset: #0f1722; --line: #28374a;
+  --text: #ebf0f9; --muted: #9cacc1; --dim: #8296b1;
+  --blue: #79baff; --purple: #c5a6ff; --green: #31d6a0;
+  --amber: #ffba68; --red: #ff7282;
+  --mono: "Cascadia Mono", Consolas, monospace;
+  font: 15px/1.45 "Segoe UI", Arial, sans-serif;
+}
+
+.panel-overlay {
+  width: min(94vw, 1480px); height: 91vh; height: 91dvh;
+  max-width: 94vw; max-height: 91vh; margin: auto; padding: 0;
+  background: var(--bg); color: var(--text); border: 1px solid #52779c;
+  border-radius: 12px; overflow: auto; box-shadow: 0 20px 70px #0009;
+}
+.panel-overlay::backdrop { background: rgb(3 8 16 / .78); }
+.overlay-header {
+  position: sticky; top: 0; z-index: 5; display: flex; justify-content: space-between;
+  align-items: center; gap: 12px; padding: 9px 14px; border-bottom: 1px solid var(--line);
+  background: var(--panel);
+}
+.overlay-content { padding: clamp(8px, 2vw, 18px); }

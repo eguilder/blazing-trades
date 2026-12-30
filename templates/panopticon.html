@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Panopticon</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<link rel="stylesheet" href="{{ url_for('static', filename='shared.css') }}">
+<link rel="stylesheet" href="{{ url_for('static', filename='panopticon.css') }}">
+</head>
+<body>
+<header>
+  <div class="bar">
+    <div class="brand"><span class="logo" aria-hidden="true">Δ</span><strong>Panopticon</strong></div>
+    <div class="connection" id="position-connection">
+      <span id="excess-liquidity">Excess liquidity <strong>—</strong></span>
+      <span class="feed" id="feed">IBKR</span>
+      <button id="refresh" type="button">Refresh positions</button>
+    </div>
+  </div>
+  <nav class="workspace-tabs" role="tablist" aria-label="Panopticon views">
+    <button id="positions-tab" type="button" role="tab" aria-controls="positions-workspace" aria-selected="true">Positions</button>
+    <button id="backtest-tab" type="button" role="tab" aria-controls="backtest-workspace" aria-selected="false" tabindex="-1">Backtest</button>
+  </nav>
+</header>
+<main id="positions-workspace" role="tabpanel" aria-labelledby="positions-tab">
+  <div class="notice" id="notice" role="status" aria-live="polite">Loading positions…</div>
+  <div id="review"></div>
+  <details class="portfolio" id="portfolio" hidden>
+    <summary id="portfolio-title">IBKR positions</summary>
+    <div class="details" id="portfolio-table"></div>
+  </details>
+</main>
+<main id="backtest-workspace" role="tabpanel" aria-labelledby="backtest-tab" hidden>
+  <iframe id="backtest-frame" title="Short strangle backtest and ruleset ratings"
+          sandbox="allow-scripts allow-downloads" referrerpolicy="no-referrer"></iframe>
+</main>
+{% include "_panel_overlay.html" %}
+<script src="{{ url_for('static', filename='panel-overlay.js') }}"></script>
+<script src="{{ url_for('static', filename='panopticon.js') }}"></script>
+</body>
+</html>
