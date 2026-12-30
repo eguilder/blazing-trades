@@ -354,6 +354,18 @@ delta target, normally 0.20 with the default ruleset. If no strike qualifies,
 the report distinguishes missing contracts, unavailable deltas, and deltas
 above the target.
 Matching same-ticker stock positions are included in the current delta total.
+Both the spot check and Panopticon include long options in current and
+proposed delta and daily theta. Each option Greek is multiplied by its
+signed quantity. Totals are per share, and the dashboard also shows net
+delta in shares. Only the short pair drives the adjustment rules.
+Long legs stay in place when the short strikes or expiries change.
+
+Within each account, ticker, currency, trading class and multiplier, the
+tools match same-expiry outer longs to the nearest short first. Remaining
+long contracts go to the closest expiry and then strike on the same side.
+Each contract counts once. Check the listed legs if you also hold a
+separate long option on that ticker.
+
 If stock shares are present, the recommendation includes closing that position
 and any applicable option adjustment.
 Suggested roll expirations are monthly only. If an existing strangle contains
@@ -555,9 +567,22 @@ Use `IB_STRANGLE_SERVICE_CLIENT_ID` to set the dashboard's starting client ID.
   pair for the same account, symbol and currency, excluding pairs already
   shown in other panels. If the match is unclear, a warning appears above
   the previous snapshot. Use **Refresh positions** to rebuild the list.
-- For a **HOLD** decision, the Proposed trade panel compares the current
+- When both short legs are below the alert threshold and the decision is
+  **HOLD**, the panel recommends keeping the position and gives the reason.
+  It skips the checklist and hedge search.
+- When a short leg reaches the alert threshold and the decision is still
+  **HOLD**, the Proposed trade panel compares the current
   DTE and absolute leg deltas with the active ruleset. Each action lists its
   met and unmet conditions, including any optional risk rules.
+- Only a standalone **HOLD** at or above the alert threshold offers optional hedges, regardless of the spot
+  price. Each alternative independently reduces the absolute net delta of
+  the short pair and its long options. Shares are rounded to the nearest
+  whole share. The option search considers buying a call above the short
+  call or a put below the short put, with the same expiry and a valid
+  two-sided quote. It chooses the closest result to zero delta, up to one
+  contract per short on that side. The bid is an illustrative limit price.
+  The actual fill may differ or the order may never fill. These alternatives
+  leave the primary decision and existing stock hedge rules unchanged.
 - Panopticon limits rolls to **60 calendar days from the review date**.
   Both legs must move to the same monthly expiry after the later of their
   current expiries. If no eligible expiry fits, the dashboard shows **NO TRADE**
@@ -573,10 +598,10 @@ Use `IB_STRANGLE_SERVICE_CLIENT_ID` to set the dashboard's starting client ID.
   remains available under its existing rules for wide opening spreads.
 - **Combo Premium** shows net extrinsic premium in the contract currency.
   It uses the same per-leg calculation as `ibkr_option_greeks.py` and subtracts
-  the extrinsic premium of matching long wings from the short pair’s total.
-  The service matches the closest eligible outer strikes with the same
-  expiry and allocates each long contract once. The heading lists the included
-  wings. The total requires quotes for every included leg and the underlying.
+  the extrinsic premium of included long options from the short pair’s total.
+  The heading identifies jade lizards and iron condors. The leg tables show
+  each long option and its Greeks. The total requires quotes for every
+  included leg and the underlying.
   Proposed trades and dials continue to follow the short-strangle rules.
 - The current and proposed cards show strikes, expiries, quantities, premiums,
   available Greeks, share-equivalent net delta, and implied-move limits.

@@ -283,6 +283,7 @@ class GroupReview:
     init_margin_change: float | None = None
     margin_preview_issue: str = ""
     hold_checks: tuple = ()
+    hold_hedges: dict = field(default_factory=dict)
 
     @property
     def trade_shares(self) -> float:
@@ -306,7 +307,7 @@ def request_position_quote(ib, leg, args, cache, progress):
         qualified = ib.qualifyContracts(contract)
         if qualified:
             contract = qualified[0]
-    ticker = ib.reqMktData(contract, "100,101,104,106" if leg.quantity < 0 else "", False, False)
+    ticker = ib.reqMktData(contract, "100,101,104,106", False, False)
     try:
         deadline = time.monotonic() + args.wait
         prefer_model_until = time.monotonic() + min(args.wait, OPTION_MODEL_GRACE)
@@ -317,7 +318,7 @@ def request_position_quote(ib, leg, args, cache, progress):
             now = time.monotonic()
             if leg.quantity > 0:
                 quote_ready = option_premium(ticker) is not None
-                greeks_ready = hasattr(greeks, "theta") or now >= prefer_model_until
+                greeks_ready = hasattr(greeks, "delta") and hasattr(greeks, "theta")
             else:
                 quote_ready = relative_spread(ticker) is not None
                 greeks_ready = ready and (model_ready or now >= prefer_model_until)
@@ -369,17 +370,22 @@ def review_group(
             LOGGER.exception("Wing quote unavailable for %s %s %s %g",
                              wing.symbol, wing.expiry, wing.right, wing.strike)
         apply_option_greeks(wing, greeks, spot or greek_value(greeks, "undPrice"), historical_vol, args.risk_free_rate)
+        wing.gamma = greek_value(greeks, "gamma")
+        wing.vega = greek_value(greeks, "vega")
+        wing.iv_source = getattr(greeks, "iv_source", None)
 
-    def replacement_quotes(right, expiry, current_spot):
+    def replacement_quotes(right, expiry, current_spot, *, outside=None):
         chain_key = ("contracts", symbol, args.currency, expiry)
         if chain_key not in cache:
             progress(f"Looking up {symbol} {expiry} option contracts")
             cache[chain_key] = check.actual_contracts(
                 ib, symbol, expiry, args.exchange, args.currency
             )
-        quote_key = (chain_key, right, current_spot, historical_vol)
+        quote_key = (chain_key, right, current_spot, historical_vol, outside)
         if quote_key not in cache:
             contracts = [contract for contract in cache[chain_key] if contract.right.upper() == right]
+            if outside is not None:
+                contracts = [c for c in contracts if (c.strike > outside if right == "C" else c.strike < outside)]
             batch_size = check.CHAIN_QUOTE_BATCH_SIZE
             batches = math.ceil(len(contracts) / batch_size)
             quotes = []
@@ -412,16 +418,77 @@ def review_group(
         )
         apply_option_greeks(quote, quote.computation, current_spot, historical_vol, args.risk_free_rate)
 
+    def hedge_quotes(right, expiry, current_spot):
+        return replacement_quotes(right, expiry, current_spot, outside=legs[right].strike)
+
     liquidity_key = ("hedge liquidity", account, args.currency)
     if liquidity_key not in cache:
         cache[liquidity_key] = check.account_liquidity_in_currency(ib, account, args.currency)
     return propose_trade(legs, spot, historical_vol, args, stock_positions, later_expiry,
                          replacement_quotes, refine_replacement, wings=wings,
-                         excess_liquidity=cache[liquidity_key])
+                         excess_liquidity=cache[liquidity_key], hedge_quotes=hedge_quotes)
+
+
+def net_share_delta(options, shares=0):
+    total = shares
+    for leg in options:
+        if not check.valid_number(leg.delta):
+            return None
+        total += leg.delta * leg.quantity * multiplier(leg.contract)
+    return total
+
+
+def hold_hedges(legs, wings, spot, quotes_for):
+    """Independent alternatives to HOLD, each measured against the current position."""
+    net = net_share_delta((*legs.values(), *wings))
+    if net is None or abs(net) < 1e-9:
+        return {}
+    alternatives = {}
+    shares = round(-net)
+    if abs(net + shares) < abs(net):
+        alternatives["shares"] = {"quantity": shares, "after": net + shares}
+    right = "C" if net < 0 else "P"
+    short = legs[right]
+    try:
+        quotes = quotes_for(right, short.expiry, spot) if quotes_for else ()
+    except Exception:
+        LOGGER.warning("Hedge chain unavailable for %s %s", short.symbol, short.expiry, exc_info=True)
+        alternatives["optionIssue"] = "Option chain unavailable."
+        quotes = ()
+    direction = 1 if right == "C" else -1
+    best = None
+    for quote in quotes:
+        contract = quote.contract
+        spread = relative_spread(quote)
+        if (spread is None or not check.valid_number(quote.delta) or not 0 < direction * quote.delta <= 1
+                or contract.right != right or contract.symbol != short.symbol
+                or contract.currency != short.contract.currency
+                or (short.contract.tradingClass and contract.tradingClass != short.contract.tradingClass)
+                or check.normalize_expiry(contract.lastTradeDateOrContractMonth) != short.expiry
+                or multiplier(contract) != multiplier(short.contract)
+                or direction * (contract.strike - short.strike) <= 0):
+            continue
+        per_contract = quote.delta * multiplier(contract)
+        quantity = min(int(abs(short.quantity)), max(1, round(-net / per_contract)))
+        after = net + quantity * per_contract
+        if not quantity or abs(after) >= abs(net) - 1e-9:
+            continue
+        mid = (quote.bid + quote.ask) / 2
+        rank = (round(abs(after), 9), spread, quantity * mid)
+        if best is None or rank < best:
+            best = rank
+            alternatives["option"] = {
+                "right": right, "strike": contract.strike, "expiry": check.parse_expiry(short.expiry).isoformat(),
+                "quantity": quantity, "after": after, "delta": quote.delta, "estimated": quote.delta_estimated,
+                "bid": quote.bid, "ask": quote.ask, "mid": mid,
+                "bidDebit": quote.bid * multiplier(contract) * quantity,
+                "wide": spread > WIDE_OPTION_SPREAD,
+            }
+    return alternatives
 
 
 def propose_trade(legs, spot, historical_vol, args, stock_positions, later_expiry, replacement_quotes,
-                  refine_replacement=None, *, wings=(), excess_liquidity=None):
+                  refine_replacement=None, *, wings=(), excess_liquidity=None, hedge_quotes=None):
     if not check.valid_number(spot) or spot <= 0:
         spot = next((leg.underlying_price for leg in legs.values()
                      if check.valid_number(leg.underlying_price) and leg.underlying_price > 0), None)
@@ -454,7 +521,7 @@ def propose_trade(legs, spot, historical_vol, args, stock_positions, later_expir
         if not shared_roll_expiry or check.parse_expiry(shared_roll_expiry) > cutoff:
             reason = (f"Both legs must roll past {latest}. No eligible monthly expiry "
                       f"fits the {MAX_ROLL_DTE} DTE limit (through {cutoff}).")
-            return GroupReview(spot, historical_vol, "NO_TRADE", [reason], stock_shares, 0,
+            return GroupReview(spot, historical_vol, "NO_TRADE", [reason, *reasons], stock_shares, 0,
                                {}, {}, wings=list(wings))
     for right in rights_to_replace:
         leg = legs[right]
@@ -512,17 +579,25 @@ def propose_trade(legs, spot, historical_vol, args, stock_positions, later_expir
         if relative_spread(legs[right]) is None:
             replacement_issues[right] = f"current strike {legs[right].strike:g} has no valid bid/ask quote."
     if replacement_issues:
-        reasons = [f"{action.title()} skipped because one or more legs cannot be replaced."]
+        reasons.insert(0, f"{action.title()} skipped because one or more legs cannot be replaced.")
         action = "NO_TRADE"
         replacements = {}
     elif stock_shares:
         reasons.append(
             f"existing stock position ({stock_shares:+g} shares) must be closed with the advised option action; do not add to the hedge"
         )
+    alerted_hold = action == "HOLD" and not stock_shares and any(
+        check.valid_number(leg.delta) and abs(leg.delta) >= check.shared_rules.ALERT_DELTA
+        for leg in legs.values()
+    )
+    alternatives = {}
+    if alerted_hold:
+        alternatives = hold_hedges(legs, wings, spot, hedge_quotes or replacement_quotes)
     return GroupReview(
         spot, historical_vol, action, reasons, stock_shares, hedge_shares,
         replacements, replacement_issues, wings=list(wings),
-        hold_checks=rule_decision.hold_checks if action == "HOLD" else (),
+        hold_checks=rule_decision.hold_checks if alerted_hold else (),
+        hold_hedges=alternatives,
     )
 
 
@@ -682,12 +757,7 @@ def position_details(legs, spot, rate, shares, changes, wings=()):
         for leg in legs.values()
     ]
     combo_legs = [*legs.values(), *wings]
-    share_deltas = [
-        check.signed_short_delta(leg) * abs(leg.quantity) * multiplier(leg.contract)
-        for leg in combo_legs if leg.delta is not None
-    ]
-    net_delta = sum(share_deltas) + shares if len(share_deltas) == len(combo_legs) else None
-    theta = [leg.theta * leg.quantity if leg.theta is not None else None for leg in combo_legs]
+    net_delta = net_share_delta(combo_legs, shares)
     time_premiums = []
     for leg in combo_legs:
         quote = leg.premium if leg.premium is not None else leg.mid_price
@@ -697,10 +767,12 @@ def position_details(legs, spot, rate, shares, changes, wings=()):
     combo_premium = sum(time_premiums) if all(premium is not None for premium in time_premiums) else None
     return {
         "legs": [leg_details(legs[right], spot, rate, changes.get(right)) for right in ("P", "C")],
+        "longLegs": [leg_details(wing, spot, rate, "Keep" if changes else None) for wing in wings],
+        "strategy": check.combination_name(legs, wings),
         "shares": shares,
         "netDelta": net_delta,
         "comboDelta": net_delta / multiplier(legs["P"].contract) if net_delta is not None else None,
-        "thetaSum": sum(theta) if all(value is not None for value in theta) else None,
+        "thetaSum": check.combo_greek(legs, "theta", wings=wings),
         "comboPremium": combo_premium,
         "premiumWings": [{"right": leg.right, "strike": leg.strike, "quantity": leg.quantity}
                          for leg in wings],
@@ -766,6 +838,7 @@ def review_details(account, symbol, legs, review, rate):
         "spot": review.spot,
         "historicalVol": review.historical_vol,
         "action": review.action_label,
+        "holdHedges": review.hold_hedges,
         "reasons": review.reasons,
         "holdChecks": [{"rule": name, "conditions": [{"text": text, "met": met} for text, met in conditions]}
                        for name, conditions in review.hold_checks],
@@ -796,52 +869,11 @@ def portfolio_row(position):
 
 
 def option_pairs(options):
-    """Keep the CLI's expiry matching while retaining duplicate expiry labels."""
-    legs = [DashboardLeg(position.contract, float(position.position)) for position in options]
-    puts = sorted((leg for leg in legs if leg.right == "P"), key=lambda leg: leg.expiry)
-    calls = sorted((leg for leg in legs if leg.right == "C"), key=lambda leg: leg.expiry)
-    unmatched_puts = []
-    for put in puts:
-        call = next((leg for leg in calls if leg.expiry == put.expiry), None)
-        if call is None:
-            unmatched_puts.append(put)
-        else:
-            calls.remove(call)
-            yield put.symbol, put.expiry, {"P": put, "C": call}
-    for put in unmatched_puts:
-        if not calls:
-            break
-        expiry = check.parse_expiry(put.expiry)
-        call = min(calls, key=lambda leg: abs((check.parse_expiry(leg.expiry) - expiry).days))
-        calls.remove(call)
-        yield put.symbol, f"P {put.expiry} / C {call.expiry}", {"P": put, "C": call}
+    return check.option_pairs(options, DashboardLeg)
 
 
 def match_wings(pairs, long_options):
-    """Allocate same-expiry outer longs to the nearest short, once per contract."""
-    longs = [DashboardLeg(position.contract, float(position.position)) for position in long_options]
-    remaining = [leg.quantity for leg in longs]
-    needed = {(index, right): abs(leg.quantity)
-              for index, (_, _, legs) in enumerate(pairs) for right, leg in legs.items()}
-    candidates = []
-    for index, (_, _, legs) in enumerate(pairs):
-        for wing_index, wing in enumerate(longs):
-            short = legs.get(wing.right)
-            if short is None or wing.expiry != short.expiry:
-                continue
-            distance = (wing.strike - short.strike) * (1 if short.right == "C" else -1)
-            if distance > 0:
-                candidates.append((distance, index, wing_index))
-    wings = defaultdict(list)
-    for _, index, wing_index in sorted(candidates):
-        wing = longs[wing_index]
-        key = (index, wing.right)
-        quantity = min(needed[key], remaining[wing_index])
-        if quantity > 0:
-            wings[index].append(DashboardLeg(wing.contract, quantity))
-            needed[key] -= quantity
-            remaining[wing_index] -= quantity
-    return wings
+    return check.match_wings(pairs, long_options, DashboardLeg)
 
 
 def resolve_combo(target, candidates, other_combos):
@@ -1635,6 +1667,13 @@ PAGE = r"""<!doctype html>
   .rule-check span { display: block; margin-bottom: 4px; }
   .rule-check .met { color: var(--green); }
   .rule-check .unmet { color: var(--amber); }
+  .hold-hedges { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--line); }
+  .hold-hedges h3 { color: var(--text); font-size: 15px; margin: 0 0 6px; }
+  .hedge-choice { padding: 11px 13px; margin-top: 10px; background: var(--inset);
+    border: 1px solid var(--line); border-radius: 7px; line-height: 1.55; }
+  .hedge-choice b { color: var(--blue); }
+  .hedge-choice strong { color: var(--text); }
+  .hedge-choice .wide { color: var(--amber); }
   .model-note { color: var(--dim); font-size: 12px; padding: 11px 1px; }
   .portfolio { margin-top: 16px; padding: 13px 15px; }
   .portfolio .details { margin-top: 10px; }
@@ -1724,13 +1763,16 @@ function table(headers, rows, label) {
 }
 
 function showPortfolio({positions, reviews = [], warnings = [], unpaired = 0}, preview = false) {
+  const order = new Intl.Collator("en", {numeric: true, sensitivity: "base"});
+  const sortedPositions = [...positions].sort((a, b) =>
+    order.compare(a.description, b.description) || order.compare(a.account, b.account));
   $("portfolio").hidden = false;
   $("portfolio").open = !reviews.length;
   $("portfolio-title").textContent = 'IBKR positions · ' + positions.length +
     (unpaired ? ' · ' + unpaired + ' unmatched short option legs' : '');
   $("portfolio-table").innerHTML = positions.length ? table(
     ["Instrument", "Type", "Strike", "Quantity", "Avg cost", "Currency", "Account"],
-    positions.map(position => [escape(position.description), escape(position.type), strikePrice(position.strike), qty(position.quantity),
+    sortedPositions.map(position => [escape(position.description), escape(position.type), strikePrice(position.strike), qty(position.quantity),
       num(position.averageCost), escape(position.currency), escape(position.account)]),
     "IBKR portfolio"
   ) : '<p class="empty">No open positions matched this view.</p>';
@@ -1759,11 +1801,42 @@ function holdChecks(group) {
     rows.join('') + '</div>';
 }
 
+function holdHedges({holdHedges, current, symbol, currency}) {
+  const {shares, option, optionIssue} = holdHedges || {};
+  if (!shares && !option && !optionIssue) return "";
+  const after = value => 'Net Δ in shares ' + signed(current.netDelta, 1) + ' → ' +
+    signed(Math.abs(value) < 0.05 ? 0 : value, 1);
+  const choices = [];
+  if (shares) {
+    const count = Math.abs(shares.quantity);
+    choices.push('<b>HEDGE · Shares</b><p><strong>' + (shares.quantity > 0 ? 'Buy ' : 'Short ') +
+      qty(count) + ' ' + escape(symbol) + (count === 1 ? ' share' : ' shares') +
+      '</strong></p>' + after(shares.after));
+  }
+  if (option) {
+    const price = value => num(value, 3);
+    const limit = option.bid < option.mid ?
+      'Below-mid limit at the bid ' + price(option.bid) + ' · Debit ' + num(option.bidDebit) +
+        ' ' + escape(currency) + ' if filled. A fill is not guaranteed.' : 'Bid and ask are equal.';
+    choices.push('<b>HEDGE · Options</b><p><strong>Buy ' + qty(option.quantity) + ' × ' +
+      escape(symbol) + ' ' + escape(option.expiry) + ' ' + strikePrice(option.strike) + ' ' +
+      rightName(option.right).toLowerCase() + '</strong> · Δ ' + signed(option.delta) +
+      (option.estimated ? ' (estimated)' : '') + '</p>' + after(option.after) +
+      '<p>Bid ' + price(option.bid) + ' · Mid ' + price(option.mid) + ' · Ask ' + price(option.ask) +
+      (option.wide ? ' · <span class="wide">Wide spread</span>' : '') + '</p><p>' + limit + '</p>');
+  } else if (optionIssue) {
+    choices.push('<b>HEDGE · Options</b><p>' + escape(optionIssue) + '</p>');
+  }
+  return '<section class="hold-hedges"><h3>Optional hedges</h3>' +
+    (option && shares ? '<p>These are separate alternatives. Each starts from the current position.</p>' : '') +
+    choices.map(choice => '<div class="hedge-choice">' + choice + '</div>').join('') + '</section>';
+}
+
 function tradeCopy(group) {
   const {account, tradeShares, replacementNeeded, cashFlow, currency, wideSpreads = [], issues, action, reasons,
     initMarginChange, marginPreviewIssue} = group;
   const messages = [];
-  if (action === "HOLD" && group.holdChecks?.length) return holdChecks(group);
+  const showChecks = action === "HOLD" && group.holdChecks?.length;
   if (tradeShares || replacementNeeded) {
     const baseCurrency = excessLiquidity.find(row => row.account === account)?.currency;
     const margin = numeric(initMarginChange) ? signed(initMarginChange, 2) : "Unavailable";
@@ -1792,12 +1865,14 @@ function tradeCopy(group) {
       messages.push('<span class="spread-warning"><b>Wide bid/ask spread' + (legs.length > 1 ? 's' : '') +
         '</b> · ' + legs.join(' · ') + '. ' + impact + '</span>');
     }
-  } else if (!tradeShares) {
+  } else if (!tradeShares && !showChecks) {
     messages.push(action.includes("CLOSE_REVIEW") ? "Review the position before closing." :
       reasons.some(reason => reason.includes("delta unavailable")) ? "Option delta data is unavailable for this review." :
+      action === "HOLD" ? "<strong>HOLD · Keep the current position. No trade is recommended.</strong>" :
       "No trade proposed for this snapshot.");
   }
-  return '<div class="action-copy">' + messages.map(message => '<p>' + message + '</p>').join("") +
+  const holdDetails = action === "HOLD" ? (showChecks ? holdChecks(group) : "") + holdHedges(group) : "";
+  return holdDetails + '<div class="action-copy">' + messages.map(message => '<p>' + message + '</p>').join("") +
     (reasons.length ? '<ul>' + reasons.map(reason => '<li>' + escape(reason) + '</li>').join("") + '</ul>' : "") + '</div>';
 }
 
@@ -1896,7 +1971,7 @@ function renderBlock({group, ruleset, result}, index) {
     escape(premium) + '</strong></h2><p class="combo-summary">' + summary +
     '</p><div class="combo-metadata"><p>' + escape(expiries(group)) + ' · ' + minDte +
     ' DTE · ' + escape(account) + ' · HV ' + percent(historicalVol) + '</p>' +
-    (wings.length ? '<p>Long wings included · ' + escape(wings.join(' · ')) + '</p>' : '') +
+    (wings.length ? '<p>' + escape(current.strategy) + ' · Long ' + escape(wings.join(' · ')) + '</p>' : '') +
     (result ? '<p>' + (result.cached ? 'Cached snapshot ' : 'Snapshot ') +
       escape(new Date(result.updatedAt).toLocaleString()) + '</p>' : '') +
     '</div></div></div><div class="combo-header-actions"><div class="ruleset-controls"><label class="picker"><span class="label">Ruleset</span>' +
@@ -1926,8 +2001,10 @@ function card(title, group, position, proposed, index) {
     (!proposed && numeric(position.comboPremium) ? " · Premium " + num(position.comboPremium) + " " + currency : "") :
     action.replaceAll("_", " ") + " · " + (group.reasons[0] || "No proposed adjustment.");
   const copy = proposed ? tradeCopy(group) : "";
+  const badgeAction = action === "HOLD" && (group.holdHedges?.shares || group.holdHedges?.option)
+    ? "HEDGE" : action;
   const badge = proposed
-    ? '<span class="badge ' + (action === "HOLD" ? "" : "alert") + '">' + escape(action.replaceAll("_", " ")) + '</span>'
+    ? '<span class="badge ' + (badgeAction === "HOLD" ? "" : "alert") + '">' + escape(badgeAction.replaceAll("_", " ")) + '</span>'
     : '<span class="badge">AT SNAPSHOT</span>';
   const start = '<section class="card' + (proposed ? ' proposed' : '') + (collapsed ? ' is-collapsed' : '') +
     '" data-panel="' + escape(panelKey) + '" data-panel-title="' + escape(symbol + " · " + title) + '">' +
@@ -1957,8 +2034,8 @@ function card(title, group, position, proposed, index) {
     '>Δ ' + signed(leg.delta) + (leg.deltaEstimated ? '*' : '') + '</small>' +
     '</div>').join("") + '</div>';
   const legs = table(["Leg / expiry", "Strike", "Qty", "Δ", "Θ/day", "Γ", "Vega", "IV", "Premium"],
-    position.legs.map(leg => [
-      '<span class="' + rightClass(leg.right) + '">' + rightName(leg.right) + '</span>' +
+    [...position.legs, ...(position.longLegs || [])].map(leg => [
+      '<span class="' + rightClass(leg.right) + '">' + (leg.quantity > 0 ? 'Long ' : '') + rightName(leg.right) + '</span>' +
         (leg.change ? ' · ' + escape(leg.change) : '') + '<small>' + escape(leg.expiry) + '</small>',
       strikePrice(leg.strike), qty(leg.quantity), signed(leg.delta) + (leg.deltaEstimated ? '*' : ''),
       signed(leg.theta, 4) + (leg.thetaEstimated ? '*' : ''),

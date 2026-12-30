@@ -11,6 +11,71 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import short_strangle_service as service
 
 
+class MultiLegTests(unittest.TestCase):
+    def position(self, side, strike, quantity, expiry="20270319"):
+        contract = service.check.Option("FRHC", expiry, strike, side, "SMART", currency="USD",
+                                        multiplier="100", conId=strike)
+        return SimpleNamespace(account="Account", contract=contract, position=quantity, avgCost=100)
+
+    def setUp(self):
+        self.shorts = [self.position("P", 150, -1), self.position("C", 185, -1)]
+        self.longs = [self.position("C", 210, 1)]
+        self.greeks = {150: (-0.300, -0.020), 185: (0.412, -0.018), 210: (0.232, -0.045),
+                       130: (-0.10, -0.012)}
+
+    def test_current_and_proposed_include_jade_lizard_and_iron_condor_longs(self):
+        for longs, name, delta, theta in [
+            (self.longs, "Jade lizard", 0.120, -0.007),
+            (self.longs + [self.position("P", 130, 1)], "Iron condor", 0.020, -0.019),
+        ]:
+            pairs = list(service.option_pairs(self.shorts))
+            legs = pairs[0][2]
+            wings = service.match_wings(pairs, longs)[0]
+            for leg in (*legs.values(), *wings):
+                leg.delta, leg.theta = self.greeks[leg.strike]
+            replacement = service.DashboardChainQuote(self.position("C", 195, -1).contract, .212, -.01, .4)
+            review = service.GroupReview(180, .4, "REPOSITION", [], 0, 0, {"C": replacement}, {}, wings)
+            result = service.review_details("Account", "FRHC", legs, review, .05)
+            current, proposed = result["current"], result["proposed"]
+            self.assertEqual(current["strategy"], name)
+            self.assertEqual(len(current["longLegs"]), len(longs))
+            self.assertAlmostEqual(current["netDelta"], delta * 100)
+            self.assertAlmostEqual(current["thetaSum"], theta)
+            self.assertAlmostEqual(proposed["comboDelta"], delta + .2)
+            self.assertAlmostEqual(proposed["thetaSum"], theta - .008)
+            self.assertTrue(all(leg["change"] == "Keep" for leg in proposed["longLegs"]))
+
+    def test_extra_contracts_and_other_expiries_count_once_across_pairs(self):
+        pairs = list(service.option_pairs(self.shorts + [self.position("P", 140, -1),
+                                                         self.position("C", 200, -1)]))
+        wings = service.match_wings(pairs, [self.position("C", 210, 3), self.position("P", 145, 1, "20270416")])
+        self.assertEqual(sum(leg.quantity for group in wings.values() for leg in group), 4)
+        self.assertEqual([(leg.strike, leg.quantity) for leg in wings[1]], [(210, 2)])
+
+    def test_spot_check_quotes_long_call_and_reports_signed_totals_on_hold(self):
+        check = service.check
+        ib = MagicMock()
+        ib.positions.return_value = self.shorts + self.longs
+        args = SimpleNamespace(symbol="FRHC", exchange="SMART", wait=1, risk_free_rate=.05,
+                               vol_spike_ratio=1.5, threat_delta=.55, close_delta=.62)
+
+        def quote(ib, contract, wait, exchange):
+            delta, theta = self.greeks[contract.strike]
+            return SimpleNamespace(delta=delta, theta=theta), 2, 2
+
+        with (patch.object(check, "parse_args", return_value=args), patch.object(check, "print_rules"),
+              patch.object(check, "connect", return_value=ib), patch.object(check, "request_model", side_effect=quote),
+              patch.object(check, "request_underlying", return_value=(180, .4)),
+              patch.object(check, "decision", return_value=check.shared_rules.RuleDecision("HOLD", ())),
+              patch.object(check, "print_block") as output):
+            self.assertEqual(check.main(), 0)
+        lines = output.call_args_list[0].args[1]
+        self.assertIn("Position: Jade lizard", lines)
+        self.assertTrue(any("Long C: strike 210" in line for line in lines))
+        self.assertIn("Current position delta sum: +0.120", lines)
+        self.assertIn("Current theta sum/day: -0.0070", lines)
+
+
 class ProposalQuoteTests(unittest.TestCase):
     def setUp(self):
         service.check.activate_ruleset(service.check.shared_rules.DEFAULT_RULESET_PATH)
@@ -43,6 +108,73 @@ class ProposalQuoteTests(unittest.TestCase):
                 self.legs, 184, 0.3, self.args, stock, lambda *_: "20270219",
                 lambda right, *_: chain[right], refine,
             )
+
+    def test_below_alert_hold_has_only_a_reason_and_skips_hedge_lookup(self):
+        self.clock.today.return_value = date(2026, 12, 30)
+        self.legs["P"].delta, self.legs["C"].delta = -.136, .307
+        self.args.threat_delta = .45
+        for leg in self.legs.values():
+            leg.contract.lastTradeDateOrContractMonth = "20270219"
+        quotes = MagicMock()
+        with patch.multiple(service.check.shared_rules, ALERT_DELTA=.39, LONG_REPOSITION_MIN_DTE=49,
+                            LOW_DELTA_TRIGGER=.04):
+            review = service.propose_trade(self.legs, 245, .5, self.args, (), None, quotes)
+            self.legs["C"].delta = .39
+            alerted = service.propose_trade(self.legs, 245, .5, self.args, (), None, None)
+        self.assertEqual(review.action, "HOLD")
+        self.assertIn("below the 0.39 alert threshold", review.reasons[0])
+        self.assertFalse(review.hold_checks)
+        self.assertFalse(review.hold_hedges)
+        quotes.assert_not_called()
+        self.assertTrue(alerted.hold_checks)
+        self.assertIn("shares", alerted.hold_hedges)
+
+    def test_hold_shows_independent_share_and_option_hedges_below_min_spot(self):
+        self.legs["P"].delta = -.306
+        self.legs["C"].delta = .416
+        quotes = MagicMock(return_value=[
+            self.quote("C", 205, .11, 0, 2.50, "20270115"),
+            self.quote("C", 210, .12, 2.05, 2.35, "20270115"),
+            self.quote("C", 215, .08, 1.50, 1.90, "20270115"),
+            self.quote("C", 220, .11, 1.10, 1.20),
+        ])
+        rule = service.check.shared_rules.RuleDecision("HOLD", ())
+        with patch.object(service.check, "decision", return_value=rule):
+            review = service.propose_trade(self.legs, 178, .5, self.args, (), None, quotes)
+        quotes.assert_called_once_with("C", "20270115", 178)
+        result = service.review_details("Account", "TEST", self.legs, review, .05)
+        self.assertEqual(result["action"], "HOLD")
+        self.assertIsNone(result["proposed"])
+        self.assertEqual(result["tradeShares"], 0)
+        alternatives = result["holdHedges"]
+        self.assertEqual(alternatives["shares"]["quantity"], 11)
+        self.assertAlmostEqual(alternatives["shares"]["after"], 0)
+        option = alternatives["option"]
+        self.assertEqual(option["strike"], 210)
+        self.assertAlmostEqual(option["after"], 1)
+        self.assertAlmostEqual(option["mid"], 2.20)
+        self.assertAlmostEqual(option["bidDebit"], 205)
+
+    def test_long_call_reverses_the_hold_hedge_direction(self):
+        self.legs["P"].delta = -.307
+        self.legs["C"].delta = .411
+        wing = service.DashboardLeg(self.quote("C", 210, .303, 3, 3.5).contract, 1, delta=.303)
+        alternatives = service.hold_hedges(self.legs, [wing], 182.49, lambda *_: [])
+        self.assertEqual(alternatives["shares"]["quantity"], -20)
+
+    def test_hold_uses_long_legs_and_rejects_overhedging(self):
+        wing = service.DashboardLeg(self.legs["C"].contract, 1, delta=.23)
+        quotes = MagicMock(return_value=[self.quote("P", 150, -.25, 2, 2.5, "20270115")])
+        choices = service.hold_hedges(self.legs, [wing], 184, quotes)
+        quotes.assert_called_once_with("P", "20270115", 184)
+        self.assertEqual(choices["shares"]["quantity"], -10)
+        self.assertNotIn("option", choices)
+        quotes.return_value = [self.quote("P", 150, -.10, 2, 2.5, "20270115")]
+        self.assertEqual(service.hold_hedges(self.legs, [wing], 184, quotes)["option"]["right"], "P")
+        wing.delta = .13
+        self.assertFalse(service.hold_hedges(self.legs, [wing], 184, quotes))
+        wing.delta = None
+        self.assertFalse(service.hold_hedges(self.legs, [wing], 184, quotes))
 
     def test_hold_explains_the_active_rules_even_after_switching_symbols(self):
         self.args.threat_delta = 0.55
@@ -112,6 +244,8 @@ class ProposalQuoteTests(unittest.TestCase):
         details = service.review_details("Account", "TEST", self.legs, review, 0.05)
         self.assertIsNone(details["proposed"])
         self.assertEqual(details["action"], "NO_TRADE")
+        self.assertFalse(details["holdHedges"])
+        self.assertIn("roll both legs", details["reasons"])
         self.assertIn("2027-02-19 strike 230", details["issues"]["C"])
         self.assertIn("bid/ask", details["issues"]["C"])
         self.assertFalse(details["replacementNeeded"])

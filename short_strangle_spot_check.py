@@ -18,6 +18,7 @@ import asyncio
 import copy
 import math
 import os
+from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -129,29 +130,26 @@ def signed_short_delta(leg: Leg, option_delta: float | None = None) -> float | N
     return float(delta) * (-1 if leg.quantity < 0 else 1)
 
 
-def combo_position_delta(
-    legs: dict[str, Leg],
-    replacements: dict[str, ChainQuote | None] | None = None,
-    changed_rights: Iterable[str] = (),
-) -> float | None:
-    """Return signed combo delta, weighted by the number of contracts per leg."""
-    replacements = replacements or {}
+def combo_greek(legs, field, replacements=None, changed_rights=(), *, wings=()):
+    """Signed per-share total for all option quantities, retaining longs on adjustments."""
     changed = set(changed_rights)
     total = 0.0
     for right, leg in legs.items():
-        option_delta = leg.delta
-        if right in changed:
-            quote = replacements.get(right)
-            if quote is None:
-                return None
-            option_delta = quote.delta
-        if option_delta is None:
+        source = (replacements or {}).get(right) if right in changed else leg
+        value = getattr(source, field, None)
+        if not valid_number(value):
             return None
-        signed_delta = signed_short_delta(leg, option_delta)
-        if signed_delta is None:
+        total += float(value) * leg.quantity
+    for wing in wings:
+        value = getattr(wing, field)
+        if not valid_number(value):
             return None
-        total += signed_delta * abs(leg.quantity)
+        total += float(value) * wing.quantity
     return total
+
+
+def combo_position_delta(legs, replacements=None, changed_rights=(), *, wings=()):
+    return combo_greek(legs, "delta", replacements, changed_rights, wings=wings)
 
 
 def account_liquidity_in_currency(ib, account, currency):
@@ -565,41 +563,102 @@ def nearest_delta(quotes: Iterable[ChainQuote], right: str, target: float) -> Ch
     return max(acceptable, key=lambda q: (q.abs_delta, -float(q.contract.strike))) if acceptable else None
 
 
-def group_legs(positions: Iterable[object]) -> dict[tuple[str, str], dict[str, Leg]]:
-    by_symbol: dict[str, dict[str, list[Leg]]] = {}
-    for position in positions:
-        contract = position.contract
-        right = str(getattr(contract, "right", "")).upper()
-        if right not in {"C", "P"} or float(position.position) >= 0:
+def option_pairs(options, leg_type=Leg):
+    """Pair shorts by expiry first, retaining distinct pairs with the same expiry."""
+    legs = [leg_type(position.contract, float(position.position)) for position in options]
+    puts = sorted((leg for leg in legs if leg.right == "P"), key=lambda leg: leg.expiry)
+    calls = sorted((leg for leg in legs if leg.right == "C"), key=lambda leg: leg.expiry)
+    unmatched_puts = []
+    for put in puts:
+        call = next((leg for leg in calls if leg.expiry == put.expiry), None)
+        if call is None:
+            unmatched_puts.append(put)
+        else:
+            calls.remove(call)
+            yield put.symbol, put.expiry, {"P": put, "C": call}
+    for put in unmatched_puts:
+        if not calls:
+            break
+        expiry = parse_expiry(put.expiry)
+        call = min(calls, key=lambda leg: abs((parse_expiry(leg.expiry) - expiry).days))
+        calls.remove(call)
+        yield put.symbol, f"P {put.expiry} / C {call.expiry}", {"P": put, "C": call}
+
+
+def match_wings(pairs, long_options, leg_type=Leg):
+    """Allocate longs once within one account, symbol, currency, trading class and multiplier."""
+    longs = [leg_type(position.contract, float(position.position)) for position in long_options]
+    remaining = [leg.quantity for leg in longs]
+    needed = {(index, right): abs(leg.quantity)
+              for index, (_, _, legs) in enumerate(pairs) for right, leg in legs.items()}
+    candidates = []
+    for index, (_, _, legs) in enumerate(pairs):
+        for wing_index, wing in enumerate(longs):
+            short = legs.get(wing.right)
+            if short is None or wing.expiry != short.expiry:
+                continue
+            distance = (wing.strike - short.strike) * (1 if short.right == "C" else -1)
+            if distance > 0:
+                candidates.append((distance, index, wing_index))
+    wings = defaultdict(list)
+    for _, index, wing_index in sorted(candidates):
+        wing = longs[wing_index]
+        key = (index, wing.right)
+        quantity = min(needed[key], remaining[wing_index])
+        if quantity > 0:
+            wings[index].append(leg_type(wing.contract, quantity))
+            needed[key] -= quantity
+            remaining[wing_index] -= quantity
+    # Include extra contracts and other expiries in exposure even when they
+    # do not form a one-for-one vertical with a short.
+    for wing, quantity in zip(longs, remaining):
+        if quantity <= 0 or not pairs or wing.right not in ("P", "C"):
             continue
-        leg = Leg(contract=contract, quantity=float(position.position))
-        by_symbol.setdefault(leg.symbol, {"P": [], "C": []})[right].append(leg)
+        def proximity(index):
+            short = pairs[index][2][wing.right]
+            return (abs(parse_expiry(short.expiry) - parse_expiry(wing.expiry)), abs(short.strike - wing.strike))
 
-    groups: dict[tuple[str, str], dict[str, Leg]] = {}
-    for symbol, sides in by_symbol.items():
-        puts = sorted(sides["P"], key=lambda leg: leg.expiry)
-        calls = sorted(sides["C"], key=lambda leg: leg.expiry)
-        pairs: list[tuple[Leg, Leg]] = []
-        remaining_calls = list(calls)
-        remaining_puts = []
-        for put in puts:
-            match = next((call for call in remaining_calls if call.expiry == put.expiry), None)
-            if match is None:
-                remaining_puts.append(put)
-            else:
-                pairs.append((put, match))
-                remaining_calls.remove(match)
-        while remaining_puts and remaining_calls:
-            put = remaining_puts.pop(0)
-            call = min(remaining_calls, key=lambda item: abs(parse_expiry(item.expiry) - parse_expiry(put.expiry)).days)
-            pairs.append((put, call))
-            remaining_calls.remove(call)
+        index = min(range(len(pairs)), key=proximity)
+        allocated = next((leg for leg in wings[index] if leg.contract is wing.contract), None)
+        if allocated is None:
+            wings[index].append(leg_type(wing.contract, quantity))
+        else:
+            allocated.quantity += quantity
+    return wings
 
-        for put, call in pairs:
-            label = put.expiry if put.expiry == call.expiry else f"P {put.expiry} / C {call.expiry}"
-            groups[(symbol, label)] = {"P": put, "C": call}
-        for leg in remaining_puts + remaining_calls:
-            groups[(symbol, leg.expiry)] = {leg.right: leg}
+
+def combination_name(legs, wings):
+    if not wings:
+        return "Short strangle"
+    put, call = legs["P"], legs["C"]
+    if (put.expiry == call.expiry and put.strike < call.strike and put.quantity == call.quantity
+            and all(wing.expiry == put.expiry and wing.quantity == -put.quantity and
+                    (wing.strike > call.strike if wing.right == "C" else wing.strike < put.strike)
+                    for wing in wings)):
+        rights = sorted(wing.right for wing in wings)
+        if rights == ["C"]:
+            return "Jade lizard"
+        if rights == ["C", "P"]:
+            return "Iron condor"
+    return "Short strangle with additional longs"
+
+
+def group_legs(positions: Iterable[object]) -> dict[tuple[str, str], dict[str, Leg]]:
+    # Preserve the original short-only mapping for callers that use expiry keys.
+    by_symbol = defaultdict(list)
+    for position in positions:
+        if position.position < 0 and position.contract.right.upper() in ("P", "C"):
+            by_symbol[position.contract.symbol.upper()].append(position)
+    groups = {}
+    for symbol, shorts in by_symbol.items():
+        paired = set()
+        for _, label, legs in option_pairs(shorts):
+            groups[(symbol, label)] = legs
+            paired.update(id(leg.contract) for leg in legs.values())
+        for position in shorts:
+            if id(position.contract) not in paired:
+                leg = Leg(position.contract, float(position.position))
+                groups[(symbol, leg.expiry)] = {leg.right: leg}
     return groups
 
 
@@ -689,18 +748,19 @@ def print_block(title: str, lines: Iterable[str]) -> None:
 
 def print_group(
     ib: IB, symbol: str, expiry: str, legs: dict[str, Leg], args: argparse.Namespace,
-    stock_positions: Iterable[object] = (), *, account=None, has_long_options=False,
+    stock_positions: Iterable[object] = (), *, account=None, wings=(), has_long_options=False,
 ) -> None:
     spot, historical_vol = request_underlying(ib, symbol, args)
     ibkr_greeks_available = True
-    for leg in legs.values():
+    for leg in (*legs.values(), *wings):
         greeks, premium, mid_price = request_model(ib, leg.contract, args.wait, args.exchange)
         if greeks is None:
             ibkr_greeks_available = False
         leg.delta = float(greeks.delta) if greeks is not None and valid_number(greeks.delta) else estimated_delta(
             leg.contract, spot, historical_vol, args.risk_free_rate
         )
-        leg.theta = float(greeks.theta) if greeks is not None and valid_number(getattr(greeks, "theta", None)) else estimated_theta(
+        theta = getattr(greeks, "theta", None)
+        leg.theta = float(theta) if valid_number(theta) and theta != -2 else estimated_theta(
             leg.contract, spot, historical_vol, args.risk_free_rate
         )
         leg.implied_volatility = (
@@ -739,21 +799,24 @@ def print_group(
     action_label = f"CLOSE_HEDGE + {action}" if hedge_close_required else action
     action_lines = [
         f"Decision: {action_label} | {symbol} {expiry} | {min(leg.dte for leg in legs.values())} DTE (nearest expiry)",
+        f"Position: {combination_name(legs, wings)}",
         f"Spot: {spot:.2f}" if spot is not None else "Spot: unavailable",
     ]
     if not ibkr_greeks_available:
         action_lines.append("Note: IBKR option Greeks unavailable; deltas/IV use an outside-hours historical-volatility estimate.")
-    for right in ("P", "C"):
-        leg = legs.get(right)
-        if leg is None:
-            continue
+    for leg in (*legs.values(), *wings):
         position_delta = signed_short_delta(leg)
         delta = f"{position_delta:+.3f}" if position_delta is not None else "n/a"
         theta = f"{leg.theta:.4f}" if leg.theta is not None else "n/a"
         iv = f"{leg.implied_volatility:.3f}" if leg.implied_volatility is not None else "n/a"
-        breach = " BREACH" if is_strike_breach(leg, spot) else ""
-        action_lines.append(f"Short {right}: strike {leg.strike:g}, qty {leg.quantity:g}, delta {delta}, theta/day {theta}, IV {iv}{breach}")
-    current_delta_sum = combo_position_delta(legs)
+        breach = " BREACH" if leg.quantity < 0 and is_strike_breach(leg, spot) else ""
+        side = "Short" if leg.quantity < 0 else "Long"
+        action_lines.append(f"{side} {leg.right}: strike {leg.strike:g}, qty {leg.quantity:g}, expiry {leg.expiry}, "
+                            f"delta {delta}, theta/day {theta}, IV {iv}{breach}")
+    current_delta_sum = combo_position_delta(legs, wings=wings)
+    current_theta_sum = combo_greek(legs, "theta", wings=wings)
+    action_lines.append(f"Current theta sum/day: {current_theta_sum:.4f}" if current_theta_sum is not None
+                        else "Current theta sum/day: unavailable")
     net_current_delta = current_delta_sum + stock_delta if current_delta_sum is not None else None
     if hedge_close_required:
         side = "sell" if stock_shares > 0 else "buy to cover"
@@ -808,7 +871,7 @@ def print_group(
         )
         replacement_by_right[right] = nearest_delta(quotes, right, target_delta)
     hedge_shares = 0
-    if action in {"ROLL", "REPOSITION"} and not hedge_close_required and not has_long_options and account:
+    if action in {"ROLL", "REPOSITION"} and not hedge_close_required and not (wings or has_long_options) and account:
         liquidity = account_liquidity_in_currency(ib, account, args.currency)
         hedge = stock_hedge_for_adjustment(legs, replacement_by_right, spot, historical_vol, args, liquidity)
         if hedge is not None:
@@ -870,7 +933,9 @@ def print_group(
 
     if action in {"ROLL", "REPOSITION"}:
         action_lines.append(f"Legs to change: {', '.join(rights_to_replace) if rights_to_replace else 'none'}")
-        proposed_delta_sum = combo_position_delta(legs, replacement_by_right, rights_to_replace)
+        for wing in wings:
+            action_lines.append(f"Keep long {wing.right}: strike {wing.strike:g}, qty {wing.quantity:g}, expiry {wing.expiry}")
+        proposed_delta_sum = combo_position_delta(legs, replacement_by_right, rights_to_replace, wings=wings)
         proposed_delta_label = (
             "Proposed position delta sum after hedge close"
             if hedge_close_required else "Proposed position delta sum"
@@ -879,18 +944,7 @@ def print_group(
             f"{proposed_delta_label}: {proposed_delta_sum:+.3f}"
             if proposed_delta_sum is not None else f"{proposed_delta_label}: unavailable"
         )
-        current_thetas = [leg.theta for leg in legs.values()]
-        proposed_thetas = [
-            replacement_by_right[right].theta if right in rights_to_replace and replacement_by_right.get(right) is not None
-            else (None if right in rights_to_replace else leg.theta)
-            for right, leg in legs.items()
-        ]
-        current_theta_sum = sum(current_thetas) if all(theta is not None for theta in current_thetas) else None
-        proposed_theta_sum = sum(proposed_thetas) if all(theta is not None for theta in proposed_thetas) else None
-        action_lines.append(
-            f"Current theta sum/day: {current_theta_sum:.4f}" if current_theta_sum is not None
-            else "Current theta sum/day: unavailable"
-        )
+        proposed_theta_sum = combo_greek(legs, "theta", replacement_by_right, rights_to_replace, wings=wings)
         action_lines.append(
             f"Proposed theta sum/day: {proposed_theta_sum:.4f}" if proposed_theta_sum is not None
             else "Proposed theta sum/day: unavailable"
@@ -985,23 +1039,26 @@ def main() -> int:
         if not option_positions:
             print("No short call/put positions were found in the connected IBKR portfolio.")
             return 0
-        by_account_currency = {}
+        groups = defaultdict(list)
         for position in option_positions:
-            key = (position.account, position.contract.currency)
-            by_account_currency.setdefault(key, []).append(position)
-        for (account, currency), positions in sorted(by_account_currency.items()):
+            contract = position.contract
+            multiplier = getattr(contract, "multiplier", None)
+            size = float(multiplier) if valid_number(multiplier) and float(multiplier) > 0 else 100.0
+            groups[(position.account, contract.symbol.upper(), contract.currency,
+                    getattr(contract, "tradingClass", ""), size)].append(position)
+        for (account, symbol, currency, _, _), positions in sorted(groups.items()):
             scope = [position for position in portfolio_positions
                      if position.account == account and position.contract.currency == currency]
             group_args = copy.copy(args)
             group_args.currency = currency
-            for (symbol, expiry), legs in sorted(group_legs(positions).items()):
-                if "P" in legs and "C" in legs:
-                    long_options = any(position.position > 0 and position.contract.symbol.upper() == symbol
-                                       for position in positions)
-                    print_group(ib, symbol, expiry, legs, group_args, fetch_stock_positions(scope, symbol),
-                                account=account, has_long_options=long_options)
-                else:
-                    print(f"\n{symbol} {expiry}: skipped (both a short put and short call are required)")
+            shorts = [p for p in positions if p.position < 0]
+            pairs = list(option_pairs(shorts))
+            wings = match_wings(pairs, [p for p in positions if p.position > 0])
+            for index, (_, expiry, legs) in enumerate(pairs):
+                print_group(ib, symbol, expiry, legs, group_args, fetch_stock_positions(scope, symbol),
+                            account=account, wings=wings[index], has_long_options=len(positions) > len(shorts))
+            if len(shorts) > 2 * len(pairs):
+                print(f"\n{symbol}: skipped unmatched short legs (both a short put and short call are required)")
         return 0
     finally:
         ib.disconnect()
