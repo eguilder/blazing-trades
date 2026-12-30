@@ -419,6 +419,9 @@ function drawDial({canvas, position, spot, range, deltaLimit}) {
   const [put, call] = dialLegs(position);
   const longCalls = longCallStrikes(position);
   const outerCall = Math.max(call.strike, ...longCalls);
+  const upperIV = position.ivMove?.[1];
+  const yellowUpside = position.strategy === "Jade lizard" && longCalls.length === 1 &&
+    numeric(position.comboDelta) && position.comboDelta > 0 && numeric(upperIV) && outerCall < upperIV;
   const angle = price => Math.PI + Math.PI * Math.max(0, Math.min(1, (price - low) / (high - low)));
   const xy = (a, r) => [x + Math.cos(a) * r, y + Math.sin(a) * r];
   const line = (a, inner, outer, color, weight) => {
@@ -429,12 +432,14 @@ function drawDial({canvas, position, spot, range, deltaLimit}) {
     ctx.beginPath(); ctx.arc(x, y, r, start, end);
     ctx.strokeStyle = color; ctx.lineWidth = weight; ctx.stroke();
   };
-  const green = [38, 202, 145], amber = [245, 163, 72], red = [232, 90, 110];
+  const green = [38, 202, 145], yellow = [255, 220, 115], amber = [245, 163, 72], red = [232, 90, 110];
   const blend = (from, to, t) => 'rgb(' + from.map((v, i) => Math.round(v + (to[i] - v) * t)).join(",") + ')';
   const colorAt = price => {
-    if (price <= put.strike || price >= outerCall) return "#e85a6e";
+    if (price <= put.strike) return "#e85a6e";
+    if (price >= outerCall) return yellowUpside ? "#ffdc73" : "#e85a6e";
     if (price >= call.strike) {
       const t = (price - call.strike) / (outerCall - call.strike);
+      if (yellowUpside) return blend(green, yellow, t);
       return t < .5 ? blend(green, amber, t * 2) : blend(amber, red, t * 2 - 1);
     }
     const weight = (price - put.strike) * 2 / (call.strike - put.strike) - 1;
