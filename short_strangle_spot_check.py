@@ -19,7 +19,7 @@ import copy
 import math
 import os
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -75,6 +75,8 @@ class Leg:
     underlying_price: float | None = None
     premium: float | None = None
     mid_price: float | None = None
+    gamma: float | None = None
+    vega: float | None = None
 
     @property
     def symbol(self) -> str:
@@ -109,6 +111,7 @@ class ChainQuote:
     delta_estimated: bool = False
     bid: float | None = None
     ask: float | None = None
+    computation: object | None = None
 
     @property
     def abs_delta(self) -> float | None:
@@ -182,6 +185,51 @@ def account_liquidity_in_currency(ib, account, currency):
     return None
 
 
+def call_wings(call, wings):
+    return [leg for leg in wings if leg.right == "C" and leg.quantity > 0
+            and leg.symbol == call.symbol and leg.expiry == call.expiry and leg.strike > call.strike]
+
+
+def call_spread_greeks(call, wings):
+    """Signed position Greeks. A missing quote only affects its own Greek."""
+    longs = call_wings(call, wings)
+    if not longs:
+        return None
+    result = {}
+    for field in ("delta", "theta", "gamma", "vega"):
+        total = combo_greek({"C": call}, field, wings=longs)
+        result[field] = round(total, 12) if total is not None else None
+    return result
+
+
+def format_call_spread(spread):
+    return "Net call: " + ", ".join(
+        f"{field} {value:+.4f}" if value is not None else f"{field} n/a"
+        for field, value in spread.items()
+    )
+
+
+def set_gamma_vega(leg, greeks):
+    for field in ("gamma", "vega"):
+        value = getattr(greeks, field, None)
+        setattr(leg, field, float(value) if valid_number(value) and 0 <= float(value) < 1e100 else None)
+
+
+def rule_delta(leg, wings):
+    if leg.right == "C":
+        spread = call_spread_greeks(leg, wings)
+        if spread is not None:
+            return spread["delta"]
+    return signed_short_delta(leg)
+
+
+def replacement_target(leg, wings, default):
+    delta = rule_delta(leg, wings)
+    if delta is not None and abs(delta) < SINGLE_LEG_KEEP_DELTA_MIN:
+        return LOW_DELTA_REPLACEMENT_TARGET
+    return default
+
+
 def stock_hedge_for_adjustment(legs, replacements, spot, historical_vol, args, excess_liquidity, *, wings=()):
     """Size a long stock hedge from the complete combo after pricing the adjustment."""
     if (
@@ -191,9 +239,10 @@ def stock_hedge_for_adjustment(legs, replacements, spot, historical_vol, args, e
     ):
         return None
     put, call = legs["P"], legs["C"]
+    net_call = rule_delta(call, wings)
     if (
-        not valid_number(call.delta) or not valid_number(put.delta)
-        or not shared_rules.ALERT_DELTA < abs(call.delta) <= args.hedge_max_call_delta
+        not valid_number(net_call) or not valid_number(put.delta)
+        or not shared_rules.ALERT_DELTA < abs(net_call) <= args.hedge_max_call_delta
         or not shared_rules.HEDGE_MIN_UNTESTED_DELTA <= abs(put.delta) <= shared_rules.HEDGE_MAX_UNTESTED_DELTA
         or is_volatility_spike(legs.values(), historical_vol, args.vol_spike_ratio)
     ):
@@ -547,6 +596,7 @@ def quote_chain_batch(ib: IB, contracts: list[object], wait: float, exchange: st
                 delta_estimated=greeks is None and delta is not None,
                 bid=bid,
                 ask=ask,
+                computation=greeks,
             ))
         return quotes
     finally:
@@ -554,13 +604,30 @@ def quote_chain_batch(ib: IB, contracts: list[object], wait: float, exchange: st
             ib.cancelMktData(contract)
 
 
-def nearest_delta(quotes: Iterable[ChainQuote], right: str, target: float) -> ChainQuote | None:
-    candidates = [q for q in quotes if getattr(q.contract, "right", "").upper() == right and q.abs_delta is not None]
-    # A replacement is only acceptable when it is no more aggressive than the
-    # requested target.  Choose the closest available delta from below rather
-    # than silently returning a higher-delta strike.
-    acceptable = [q for q in candidates if q.abs_delta <= target + 1e-9]
-    return max(acceptable, key=lambda q: (q.abs_delta, -float(q.contract.strike))) if acceptable else None
+def replacement_abs_delta(quote, leg=None, wings=()):
+    if not wings or leg is None or leg.right != "C":
+        return quote.abs_delta
+    candidate = Leg(quote.contract, leg.quantity, delta=quote.delta)
+    # Retain the long wing when moving the short strike within the vertical.
+    if candidate.expiry == leg.expiry:
+        longs = call_wings(leg, wings)
+        if longs and (candidate.strike == leg.strike or any(candidate.strike >= w.strike for w in longs)):
+            return None
+    delta = rule_delta(candidate, wings)
+    return abs(delta) if delta is not None else None
+
+
+def nearest_delta(quotes: Iterable[ChainQuote], right: str, target: float, *, leg=None, wings=()) -> ChainQuote | None:
+    acceptable = []
+    for quote in quotes:
+        if getattr(quote.contract, "right", "").upper() != right:
+            continue
+        delta = replacement_abs_delta(quote, leg, wings)
+        if delta is not None and delta <= target + 1e-9:
+            acceptable.append((delta, quote))
+    if not acceptable:
+        return None
+    return max(acceptable, key=lambda item: (item[0], -float(item[1].contract.strike)))[1]
 
 
 def option_pairs(options, leg_type=Leg):
@@ -673,13 +740,16 @@ def is_volatility_spike(legs: Iterable[Leg], historical_vol: float | None, ratio
 
 
 def decision(legs: dict[str, Leg], spot: float | None, historical_vol: float | None,
-             vol_ratio: float, threat_delta: float, close_delta: float):
+             vol_ratio: float, threat_delta: float, close_delta: float, *, wings=()):
     put = legs.get("P")
     call = legs.get("C")
+    spread = call_spread_greeks(call, wings) if call else None
+    if spread and spread["delta"] is None:
+        return shared_rules.RuleDecision("HOLD", ("Call spread delta unavailable for this review.",))
     result = classify_position(
         dte=min(leg.dte for leg in legs.values()),
         put_delta=put.delta if put else None,
-        call_delta=call.delta if call else None,
+        call_delta=spread["delta"] if spread else (call.delta if call else None),
         spot=spot,
         put_strike=put.strike if put else None,
         call_strike=call.strike if call else None,
@@ -691,6 +761,21 @@ def decision(legs: dict[str, Leg], spot: float | None, historical_vol: float | N
         vol_spike_ratio=vol_ratio,
         explain_hold=True,
     )
+    if spread:
+        limit = shared_rules.ALERT_DELTA
+        net_call = spread["delta"]
+        call_alert = abs(net_call) >= limit
+        status = "reached" if call_alert else "is below"
+        detail = f"Net call Δ {net_call:+.3f} {status} the {limit:.3f} absolute delta alert."
+        if result.action == "HOLD" and put and valid_number(put.delta):
+            put_alert = abs(put.delta) >= limit
+            put_status = "reached" if put_alert else "is below"
+            reason = f"Put |Δ| {abs(put.delta):.3f} {put_status} its {limit:.3f} alert."
+            if result.hold_alert:
+                reason += f" No adjustment rule was met at {min(put.dte, call.dte)} DTE."
+            return replace(result, reasons=(reason, detail),
+                           reason_alerts=((reason, put_alert), (detail, call_alert)))
+        return replace(result, reasons=(*result.reasons, detail), reason_alerts=((detail, call_alert),))
     return result
 
 
@@ -700,6 +785,7 @@ def print_rules(args: argparse.Namespace) -> None:
     print_block("RULES", [
         "Short-strangle spot check: read-only portfolio and option-chain review",
         f"Ruleset: {args.ruleset}",
+        f"Call spreads: net higher-strike long calls at the same expiry, alert at |delta| >= {ALERT_DELTA:.3f}",
         "Expiration selection: standard monthly expirations only; weekly and daily contracts are excluded from suggestions",
         "Existing nonmonthly option legs: roll both legs to the next monthly expiration unless temporary-close review takes priority",
         f"Replacement strikes: absolute delta <= {args.target_delta:.2f} (default target)",
@@ -760,6 +846,7 @@ def print_group(
             leg.contract, spot, historical_vol, args.risk_free_rate
         )
         theta = getattr(greeks, "theta", None)
+        set_gamma_vega(leg, greeks)
         leg.theta = float(theta) if valid_number(theta) and theta != -2 else estimated_theta(
             leg.contract, spot, historical_vol, args.risk_free_rate
         )
@@ -773,7 +860,7 @@ def print_group(
         leg.mid_price = mid_price
     rule_decision = decision(
         legs, spot, historical_vol, args.vol_spike_ratio, args.threat_delta,
-        args.close_delta
+        args.close_delta, wings=wings
     )
     action = rule_decision.action
     reasons = list(rule_decision.reasons)
@@ -813,6 +900,9 @@ def print_group(
         side = "Short" if leg.quantity < 0 else "Long"
         action_lines.append(f"{side} {leg.right}: strike {leg.strike:g}, qty {leg.quantity:g}, expiry {leg.expiry}, "
                             f"delta {delta}, theta/day {theta}, IV {iv}{breach}")
+    spread = call_spread_greeks(legs["C"], wings)
+    if spread:
+        action_lines.append(format_call_spread(spread))
     current_delta_sum = combo_position_delta(legs, wings=wings)
     current_theta_sum = combo_greek(legs, "theta", wings=wings)
     action_lines.append(f"Current theta sum/day: {current_theta_sum:.4f}" if current_theta_sum is not None
@@ -864,12 +954,8 @@ def print_group(
         ]
         quotes = chain_quotes(ib, contracts, args.wait, args.exchange, spot, historical_vol, args.risk_free_rate)
         replacement_quotes_by_right[right] = quotes
-        target_delta = (
-            LOW_DELTA_REPLACEMENT_TARGET
-            if abs(legs[right].delta) < SINGLE_LEG_KEEP_DELTA_MIN
-            else args.target_delta
-        )
-        replacement_by_right[right] = nearest_delta(quotes, right, target_delta)
+        target_delta = replacement_target(legs[right], wings, args.target_delta)
+        replacement_by_right[right] = nearest_delta(quotes, right, target_delta, leg=legs[right], wings=wings)
     hedge_shares = 0
     if action in {"ROLL", "REPOSITION"} and not hedge_close_required and not (wings or has_long_options) and account:
         liquidity = account_liquidity_in_currency(ib, account, args.currency)
@@ -902,11 +988,7 @@ def print_group(
                 action_lines.append(f"Keep {right}: strike {leg.strike:g}, delta {delta_text}, expiry {leg.expiry}")
                 continue
             replacement = replacement_by_right.get(right)
-            target_delta = (
-                LOW_DELTA_REPLACEMENT_TARGET
-                if abs(legs[right].delta) < SINGLE_LEG_KEEP_DELTA_MIN
-                else args.target_delta
-            )
+            target_delta = replacement_target(legs[right], wings, args.target_delta)
             if replacement is not None:
                 replacement_delta = signed_short_delta(legs[right], replacement.delta)
                 suggestion = f"Suggested {right}: {float(replacement.contract.strike):g} ({replacement_expiry_by_right[right]}, delta {replacement_delta:+.3f})"
@@ -917,7 +999,7 @@ def print_group(
                 action_lines.append(suggestion)
             else:
                 quotes = replacement_quotes_by_right.get(right, [])
-                deltas = [quote.abs_delta for quote in quotes if quote.abs_delta is not None]
+                deltas = [d for quote in quotes if (d := replacement_abs_delta(quote, legs[right], wings)) is not None]
                 if not replacement_expiry_by_right[right]:
                     detail = "no eligible monthly expiry"
                 elif not quotes:
@@ -935,6 +1017,13 @@ def print_group(
         action_lines.append(f"Legs to change: {', '.join(rights_to_replace) if rights_to_replace else 'none'}")
         for wing in wings:
             action_lines.append(f"Keep long {wing.right}: strike {wing.strike:g}, qty {wing.quantity:g}, expiry {wing.expiry}")
+        new_call = replacement_by_right.get("C")
+        if new_call and wings:
+            candidate = Leg(new_call.contract, legs["C"].quantity, delta=new_call.delta, theta=new_call.theta)
+            set_gamma_vega(candidate, new_call.computation)
+            proposed_spread = call_spread_greeks(candidate, wings)
+            if proposed_spread:
+                action_lines.append("Proposed " + format_call_spread(proposed_spread))
         proposed_delta_sum = combo_position_delta(legs, replacement_by_right, rights_to_replace, wings=wings)
         proposed_delta_label = (
             "Proposed position delta sum after hedge close"

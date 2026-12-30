@@ -28,6 +28,30 @@ def leg(right, strike, expiry="20991231", delta=None, iv=None):
 
 
 class ShortStrangleDecisionTests(unittest.TestCase):
+    def test_call_spread_offset_triggers_tightening_instead_of_close(self):
+        legs = {"P": leg("P", 90, delta=-.16), "C": leg("C", 110, delta=.52)}
+        wing = leg("C", 115, delta=.47)
+        wing.quantity = 1
+        result = decision(legs, 111, .30, 1.25, .35, .45, wings=[wing])
+        self.assertEqual(result.action, "REPOSITION")
+        self.assertTrue(any("tighten only legs" in reason for reason in result.reasons))
+        self.assertIn("C", result.replacement_rights)
+        wing.contract.lastTradeDateOrContractMonth = "20991120"
+        result = decision(legs, 111, .30, 1.25, .35, .45, wings=[wing])
+        self.assertEqual(result.action, "TEMPORARY_CLOSE_REVIEW")
+
+    def test_call_spread_roll_uses_quantities_and_inclusive_alert(self):
+        expiry = (date.today() + timedelta(days=10)).strftime("%Y%m%d")
+        legs = {"P": leg("P", 90, expiry, -.16), "C": leg("C", 110, expiry, .39)}
+        legs["C"].quantity = -2
+        wing = leg("C", 115, expiry, .301)
+        wing.quantity = 2
+        result = decision(legs, 100, .30, 1.25, .35, .45, wings=[wing])
+        self.assertEqual(result.action, "HOLD")
+        wing.delta = .265  # 2 x (0.39 - 0.265) = default 0.25 alert
+        result = decision(legs, 100, .30, 1.25, .35, .45, wings=[wing])
+        self.assertEqual(result.action, "ROLL")
+
     def test_hedge_liquidity_uses_account_and_quote_currency(self):
         ib = SimpleNamespace(
             accountSummary=lambda _: [
@@ -45,14 +69,14 @@ class ShortStrangleDecisionTests(unittest.TestCase):
 
     def test_hold_when_deltas_are_safe(self):
         legs = {"P": leg("P", 90, delta=-0.20), "C": leg("C", 110, delta=0.20)}
-        action, _ = decision(legs, 100, 0.30, 1.25, 0.35, 0.45)
-        self.assertEqual(action, "HOLD")
+        result = decision(legs, 100, 0.30, 1.25, 0.35, 0.45)
+        self.assertEqual(result.action, "HOLD")
 
     def test_reposition_in_window(self):
         expiry = (date.today() + timedelta(days=34)).strftime("%Y%m%d")
         legs = {"P": leg("P", 90, delta=-0.40, expiry=expiry), "C": leg("C", 110, delta=0.20, expiry=expiry)}
-        action, _ = decision(legs, 100, 0.30, 1.25, 0.35, 0.45)
-        self.assertEqual(action, "REPOSITION")
+        result = decision(legs, 100, 0.30, 1.25, 0.35, 0.45)
+        self.assertEqual(result.action, "REPOSITION")
 
     def test_early_reposition_is_not_blocked_by_high_leg_or_combined_delta(self):
         expiry = (date.today() + timedelta(days=22)).strftime("%Y%m%d")
@@ -64,15 +88,15 @@ class ShortStrangleDecisionTests(unittest.TestCase):
     def test_full_roll_starts_at_20_dte(self):
         expiry = (date.today() + timedelta(days=20)).strftime("%Y%m%d")
         legs = {"P": leg("P", 90, delta=-0.34, expiry=expiry), "C": leg("C", 110, delta=0.04, expiry=expiry)}
-        action, _ = decision(legs, 100, 0.30, 1.25, 0.25, 0.45)
-        self.assertEqual(action, "ROLL")
+        result = decision(legs, 100, 0.30, 1.25, 0.25, 0.45)
+        self.assertEqual(result.action, "ROLL")
 
     def test_low_delta_leg_can_be_tightened(self):
         expiry = (date.today() + timedelta(days=60)).strftime("%Y%m%d")
         legs = {"P": leg("P", 90, delta=-0.08, expiry=expiry), "C": leg("C", 110, delta=0.22, expiry=expiry)}
-        action, reasons = decision(legs, 100, 0.30, 1.25, 0.35, 0.45)
-        self.assertEqual(action, "REPOSITION")
-        self.assertTrue(any("tighten only legs" in reason for reason in reasons))
+        result = decision(legs, 100, 0.30, 1.25, 0.35, 0.45)
+        self.assertEqual(result.action, "REPOSITION")
+        self.assertTrue(any("tighten only legs" in reason for reason in result.reasons))
 
     def test_hedge_uses_default_or_custom_spot_floor(self):
         expiry = (date.today() + timedelta(days=22)).strftime("%Y%m%d")
@@ -141,9 +165,9 @@ class ShortStrangleDecisionTests(unittest.TestCase):
     def test_close_review_precedes_roll(self):
         expiry = (date.today() + timedelta(days=30)).strftime("%Y%m%d")
         legs = {"P": leg("P", 105, expiry=expiry, delta=-0.50, iv=0.60), "C": leg("C", 110, expiry=expiry, delta=0.20, iv=0.30)}
-        action, reasons = decision(legs, 100, 0.30, 1.25, 0.35, 0.45)
-        self.assertEqual(action, "TEMPORARY_CLOSE_REVIEW")
-        self.assertTrue(reasons)
+        result = decision(legs, 100, 0.30, 1.25, 0.35, 0.45)
+        self.assertEqual(result.action, "TEMPORARY_CLOSE_REVIEW")
+        self.assertTrue(result.reasons)
 
     def test_breach_and_volatility_helpers(self):
         put = leg("P", 100, delta=-0.4, iv=0.5)

@@ -74,7 +74,7 @@ def parse_args() -> argparse.Namespace:
         epilog=(
             "Examples\n"
             "  Daily AGQ bars for the most recent year\n"
-            r"    py -3 .\ibkr_historical.py AGQ 1y 1d --output .\data\agq_1d.csv" "\n"
+            r"    py -3 .\ibkr_historical.py AGQ 1y 1d" "\n"
             "  Daily AGQ bars for 1.5 years starting July 1, 2022\n"
             r"    py -3 .\ibkr_historical.py AGQ 1.5y 1d --start-date 2022-07-01" "\n"
             "  Average daily AGQ close for the most recent year\n"
@@ -126,7 +126,7 @@ def parse_args() -> argparse.Namespace:
         help="Include pre-market and after-hours candles (default: regular hours only)",
     )
     output = parser.add_mutually_exclusive_group()
-    output.add_argument("--output", type=Path, help="CSV path (default: TICKER_TIMEFRAME.csv)")
+    output.add_argument("--output", type=Path, help="CSV path (default: data/<ticker>_<bar_size>.csv, lowercase)")
     output.add_argument("--average-close", action="store_true",
                         help="Print the average daily close and estimated returns from buying one unit per close")
     parser.add_argument(
@@ -167,7 +167,7 @@ def parse_args() -> argparse.Namespace:
         else:
             args.exchange = os.getenv("IB_STOCK_EXCHANGE", "SMART")
     if args.output is None and not args.average_close:
-        args.output = Path(f"{args.ticker}_{args.timeframe_minutes}m.csv")
+        args.output = Path("data") / f"{args.ticker.lower()}_{args.timeframe.strip().lower()}.csv"
     return args
 
 

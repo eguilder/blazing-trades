@@ -138,8 +138,6 @@ def historical_csvs():
 
 @dataclass
 class DashboardLeg(check.Leg):
-    gamma: float | None = None
-    vega: float | None = None
     delta_estimated: bool = False
     theta_estimated: bool = False
     iv_source: str | None = None
@@ -166,7 +164,6 @@ def greek_value(greeks: object | None, name: str) -> float | None:
 
 @dataclass
 class DashboardChainQuote(check.ChainQuote):
-    computation: object | None = None
     theta_estimated: bool = False
 
 
@@ -284,6 +281,7 @@ class GroupReview:
     margin_preview_issue: str = ""
     hold_checks: tuple = ()
     hold_hedges: dict = field(default_factory=dict)
+    reason_alerts: dict[str, bool] = field(default_factory=dict)
 
     @property
     def trade_shares(self) -> float:
@@ -494,7 +492,7 @@ def propose_trade(legs, spot, historical_vol, args, stock_positions, later_expir
                      if check.valid_number(leg.underlying_price) and leg.underlying_price > 0), None)
     rule_decision = check.decision(
         legs, spot, historical_vol, args.vol_spike_ratio, args.threat_delta,
-        args.close_delta
+        args.close_delta, wings=wings
     )
     action = rule_decision.action
     reasons = list(rule_decision.reasons)
@@ -522,7 +520,7 @@ def propose_trade(legs, spot, historical_vol, args, stock_positions, later_expir
             reason = (f"Both legs must roll past {latest}. No eligible monthly expiry "
                       f"fits the {MAX_ROLL_DTE} DTE limit (through {cutoff}).")
             return GroupReview(spot, historical_vol, "NO_TRADE", [reason, *reasons], stock_shares, 0,
-                               {}, {}, wings=list(wings))
+                               {}, {}, wings=list(wings), reason_alerts=dict(rule_decision.reason_alerts))
     for right in rights_to_replace:
         leg = legs[right]
         replacement_expiry = shared_roll_expiry if action == "ROLL" else leg.expiry
@@ -530,32 +528,33 @@ def propose_trade(legs, spot, historical_vol, args, stock_positions, later_expir
         if action == "ROLL":
             quotes = [quote for quote in quotes
                       if check.normalize_expiry(quote.contract.lastTradeDateOrContractMonth) == shared_roll_expiry]
-        target_delta = (
-            check.LOW_DELTA_REPLACEMENT_TARGET
-            if leg.delta is not None and abs(leg.delta) < check.SINGLE_LEG_KEEP_DELTA_MIN
-            else args.target_delta
-        )
+        target_delta = check.replacement_target(leg, wings, args.target_delta)
         eligible = [quote for quote in quotes if relative_spread(quote) is not None]
-        replacement = check.nearest_delta(eligible, right, target_delta)
+        replacement = check.nearest_delta(eligible, right, target_delta, leg=leg, wings=wings)
         if replacement is not None and refine_replacement:
             refine_replacement(replacement, spot)
-            if replacement.abs_delta is None or replacement.abs_delta > target_delta + 1e-9:
+            refined = check.replacement_abs_delta(replacement, leg, wings)
+            if refined is None or refined > target_delta + 1e-9:
                 replacement = check.nearest_delta(
-                    (quote for quote in eligible if not quote.delta_estimated), right, target_delta
+                    (quote for quote in eligible if not quote.delta_estimated), right, target_delta,
+                    leg=leg, wings=wings,
                 )
                 if replacement is not None:
                     refine_replacement(replacement, spot)
+                    refined = check.replacement_abs_delta(replacement, leg, wings)
+                    if refined is None or refined > target_delta + 1e-9:
+                        replacement = None
         if replacement is not None:
             replacements[right] = replacement
             continue
-        closest = check.nearest_delta(quotes, right, target_delta)
+        closest = check.nearest_delta(quotes, right, target_delta, leg=leg, wings=wings)
         if closest is not None and relative_spread(closest) is None:
             replacement_issues[right] = (
                 f"{check.parse_expiry(replacement_expiry)} strike {closest.contract.strike:g} has no valid bid/ask quote. "
                 "No other strike within the delta limit has a valid quote."
             )
             continue
-        deltas = [quote.abs_delta for quote in quotes if quote.abs_delta is not None]
+        deltas = [d for quote in quotes if (d := check.replacement_abs_delta(quote, leg, wings)) is not None]
         if not quotes:
             detail = "IBKR returned no listed contracts for this expiry and side"
         elif not deltas:
@@ -586,10 +585,7 @@ def propose_trade(legs, spot, historical_vol, args, stock_positions, later_expir
         reasons.append(
             f"existing stock position ({stock_shares:+g} shares) must be closed with the advised option action; do not add to the hedge"
         )
-    alerted_hold = action == "HOLD" and not stock_shares and any(
-        check.valid_number(leg.delta) and abs(leg.delta) >= check.shared_rules.ALERT_DELTA
-        for leg in legs.values()
-    )
+    alerted_hold = action == "HOLD" and not stock_shares and rule_decision.hold_alert
     alternatives = {}
     if alerted_hold:
         alternatives = hold_hedges(legs, wings, spot, hedge_quotes or replacement_quotes)
@@ -598,6 +594,7 @@ def propose_trade(legs, spot, historical_vol, args, stock_positions, later_expir
         replacements, replacement_issues, wings=list(wings),
         hold_checks=rule_decision.hold_checks if alerted_hold else (),
         hold_hedges=alternatives,
+        reason_alerts=dict(rule_decision.reason_alerts),
     )
 
 
@@ -752,6 +749,11 @@ def iv_move_bound(leg, spot, standard_deviations=1):
 
 
 def position_details(legs, spot, rate, shares, changes, wings=()):
+    spread = check.call_spread_greeks(legs["C"], wings)
+    if spread:
+        components = [legs["C"], *check.call_wings(legs["C"], wings)]
+        spread["deltaEstimated"] = any(leg.delta_estimated for leg in components)
+        spread["thetaEstimated"] = any(leg.theta_estimated for leg in components)
     prices = [
         leg.mid_price if leg.mid_price is not None else leg.premium
         for leg in legs.values()
@@ -768,6 +770,7 @@ def position_details(legs, spot, rate, shares, changes, wings=()):
     return {
         "legs": [leg_details(legs[right], spot, rate, changes.get(right)) for right in ("P", "C")],
         "longLegs": [leg_details(wing, spot, rate, "Keep" if changes else None) for wing in wings],
+        "callSpread": spread,
         "strategy": check.combination_name(legs, wings),
         "shares": shares,
         "netDelta": net_delta,
@@ -840,6 +843,7 @@ def review_details(account, symbol, legs, review, rate):
         "action": review.action_label,
         "holdHedges": review.hold_hedges,
         "reasons": review.reasons,
+        "reasonAlerts": [review.reason_alerts.get(reason) for reason in review.reasons],
         "holdChecks": [{"rule": name, "conditions": [{"text": text, "met": met} for text, met in conditions]}
                        for name, conditions in review.hold_checks],
         "current": position_details(legs, review.spot, rate, review.stock_shares, {}, review.wings),
@@ -1654,6 +1658,7 @@ PAGE = r"""<!doctype html>
   .action-copy { color: var(--muted); font-size: 13px; margin-top: 11px; padding-top: 11px; border-top: 1px solid var(--line); }
   .action-copy ul { padding-left: 18px; margin: 6px 0 0; }
   .action-copy li + li { margin-top: 4px; }
+  .action-copy li.alert { color: var(--amber); }
   .action-copy p + p { margin-top: 5px; }
   .spread-warning { display: block; padding: 7px 10px; color: var(--amber); background: #30251c;
     border-left: 3px solid var(--amber); border-radius: 4px; }
@@ -1788,10 +1793,15 @@ function expiries(group) {
   return [...new Set(group.current.legs.map(leg => leg.expiry))].join(" / ");
 }
 
+function dialLegs(position) {
+  const [put, call] = position.legs;
+  return position.callSpread ? [put, {...call, ...position.callSpread}] : position.legs;
+}
+
 function holdChecks(group) {
-  const [put, call] = group.current.legs;
+  const [put, call] = dialLegs(group.current);
   const values = Math.min(put.dte, call.dte) + ' DTE · Put |Δ| ' + num(Math.abs(put.delta), 3) +
-    ' · Call |Δ| ' + num(Math.abs(call.delta), 3);
+    (group.current.callSpread ? ' · Net call |Δ| ' : ' · Call |Δ| ') + num(Math.abs(call.delta), 3);
   const rows = group.holdChecks.map(({rule, conditions}) =>
     '<div class="rule-check"><b>' + escape(rule) + '</b><div>' +
     conditions.map(({text, met}) => '<span class="' + (met ? 'met' : 'unmet') + '">' +
@@ -1873,7 +1883,11 @@ function tradeCopy(group) {
   }
   const holdDetails = action === "HOLD" ? (showChecks ? holdChecks(group) : "") + holdHedges(group) : "";
   return holdDetails + '<div class="action-copy">' + messages.map(message => '<p>' + message + '</p>').join("") +
-    (reasons.length ? '<ul>' + reasons.map(reason => '<li>' + escape(reason) + '</li>').join("") + '</ul>' : "") + '</div>';
+    (reasons.length ? '<ul>' + reasons.map((reason, index) => {
+      const alert = group.reasonAlerts?.[index];
+      const style = alert == null ? '' : alert ? ' class="alert"' : ' class="positive"';
+      return '<li' + style + '>' + escape(reason) + '</li>';
+    }).join("") + '</ul>' : "") + '</div>';
 }
 
 function renderReview() {
@@ -1905,7 +1919,7 @@ function addComboCharts(block, {current, proposed, spot}) {
   const positions = [current, proposed].filter(Boolean);
   const currentRange = dialRange(spot, positions);
   const deltaLimit = Math.max(0.5, ...positions.flatMap(position =>
-    [position.comboDelta, ...position.legs.map(leg => leg.delta)]).filter(numeric)
+    [position.comboDelta, ...dialLegs(position).map(leg => leg.delta)]).filter(numeric)
     .map(value => Math.ceil(Math.abs(value) * 2) / 2));
   for (const canvas of block.querySelectorAll("canvas")) {
     const isCurrent = canvas.dataset.dial === "current";
@@ -2017,24 +2031,25 @@ function card(title, group, position, proposed, index) {
     '</strong> · ' + escape(summary) + '</p>' +
     '<div class="position-panel-content" id="' + contentId + '"' + (collapsed ? ' hidden' : '') + '>';
   if (!position) return start + '<div class="empty">' + copy + '</div></div></section>';
-  const [put, call] = position.legs;
+  const [put, call] = dialLegs(position);
   const [ivLow, ivHigh] = position.ivMove || [];
   const thetaTotal = signed(position.thetaSum, 4);
   const dial = '<div class="dial"><canvas data-dial="' + view + '" role="img" aria-label="Combo delta ' +
-    signed(position.comboDelta) + ', short put delta ' + signed(put.delta) + ', short call delta ' +
+    signed(position.comboDelta) + ', short put delta ' + signed(put.delta) +
+    (position.callSpread ? ', net call delta ' : ', short call delta ') +
     signed(call.delta) + ', spot ' + num(spot) + ', put strike ' + strikePrice(put.strike) +
     ', call strike ' + strikePrice(call.strike) + ', IV move lower bound ' + num(ivLow) +
     ', upper bound ' + num(ivHigh) + '"></canvas><div class="dial-readout">' +
     '<div><span class="label">Combo Δ</span><strong>' + signed(position.comboDelta) + '</strong></div>' +
     '<div><span class="label">Spot · ' + escape(currency) + '</span><strong>' + num(spot) + '</strong></div>' +
     '<div><span class="label">Combo Θ/day</span><strong>' + thetaTotal + '</strong></div></div></div>';
-  const strikes = '<div class="strike-row">' + position.legs.map(leg =>
+  const strikes = '<div class="strike-row">' + dialLegs(position).map(leg =>
     '<div class="strike"><span class="' + rightClass(leg.right) + '">' + rightName(leg.right) +
     ' strike</span><b>' + strikePrice(leg.strike) + '</b><small' + (leg.breached ? ' class="negative" title="Short strike breached"' : '') +
-    '>Δ ' + signed(leg.delta) + (leg.deltaEstimated ? '*' : '') + '</small>' +
+    '>' + (leg.right === "C" && position.callSpread ? 'Net Δ ' : 'Δ ') +
+    signed(leg.delta) + (leg.deltaEstimated ? '*' : '') + '</small>' +
     '</div>').join("") + '</div>';
-  const legs = table(["Leg / expiry", "Strike", "Qty", "Δ", "Θ/day", "Γ", "Vega", "IV", "Premium"],
-    [...position.legs, ...(position.longLegs || [])].map(leg => [
+  const rows = [...position.legs, ...(position.longLegs || [])].map(leg => [
       '<span class="' + rightClass(leg.right) + '">' + (leg.quantity > 0 ? 'Long ' : '') + rightName(leg.right) + '</span>' +
         (leg.change ? ' · ' + escape(leg.change) : '') + '<small>' + escape(leg.expiry) + '</small>',
       strikePrice(leg.strike), qty(leg.quantity), signed(leg.delta) + (leg.deltaEstimated ? '*' : ''),
@@ -2043,7 +2058,15 @@ function card(title, group, position, proposed, index) {
       '<span title="' + escape(leg.ivSource || (numeric(leg.iv) ? "Sample IV" : "Contract IV unavailable")) + '">' +
       percent(leg.iv) + '</span>',
       '<span title="' + escape(leg.premiumSource) + '">' + num(leg.premium) + '</span>'
-    ]), "Leg Greeks");
+    ]);
+  if (position.callSpread) {
+    rows.push(['<strong class="call">Net call</strong>', '', '',
+      signed(call.delta) + (call.deltaEstimated ? '*' : ''),
+      signed(call.theta, 4) + (call.thetaEstimated ? '*' : ''),
+      signed(call.gamma, 4), signed(call.vega, 4), '', '']);
+  }
+  const legs = table(["Leg / expiry", "Strike", "Qty", "Δ", "Θ/day", "Γ", "Vega", "IV", "Premium"],
+    rows, "Leg Greeks");
   const landmarks = '<details class="landmarks"><summary>Estimated spot by |Δ|</summary><div class="details">' +
     table(["Short leg", "Strike", ...levels.map(level => level.toFixed(2))], position.legs.map(leg => [
       '<span class="' + rightClass(leg.right) + '">' + rightName(leg.right) + '</span>' +
@@ -2109,7 +2132,7 @@ function drawDial({canvas, position, spot, range, deltaLimit}) {
   const x = width / 2, y = height * 0.72;
   const radius = Math.max(12, Math.min(width * 0.35, y - (compact ? 44 : 48)));
   const [low, high] = range;
-  const [put, call] = position.legs;
+  const [put, call] = dialLegs(position);
   const angle = price => Math.PI + Math.PI * Math.max(0, Math.min(1, (price - low) / (high - low)));
   const xy = (a, r) => [x + Math.cos(a) * r, y + Math.sin(a) * r];
   const line = (a, inner, outer, color, weight) => {

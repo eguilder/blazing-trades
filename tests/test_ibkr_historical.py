@@ -15,6 +15,17 @@ class FixedDatetime(datetime):
 
 
 class HistoricalRangeTests(unittest.TestCase):
+    def test_default_output_uses_lowercase_ticker_and_requested_interval(self):
+        for interval in ("1d", "2H", "5m"):
+            with self.subTest(interval=interval), patch("sys.argv", ["ibkr_historical.py", "WING", "1y", interval]):
+                args = historical.parse_args()
+                self.assertEqual(args.ticker, "WING")
+                self.assertEqual(args.output.as_posix(), f"data/wing_{interval.lower()}.csv")
+
+    def test_explicit_output_preserves_path(self):
+        with patch("sys.argv", ["ibkr_historical.py", "WING", "1y", "1d", "--output", "MyFile.csv"]):
+            self.assertEqual(str(historical.parse_args().output), "MyFile.csv")
+
     def test_average_close_uses_filtered_daily_closes_without_writing_csv(self):
         for symbol, security_type, exchange, units in (
             ("AGQ", "STK", "SMART", "USD"), ("SPX", "IND", "CBOE", "index points"),

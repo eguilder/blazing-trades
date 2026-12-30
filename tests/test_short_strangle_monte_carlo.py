@@ -6,12 +6,20 @@ from datetime import date, timedelta
 from pathlib import Path
 from random import Random
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 import short_strangle_monte_carlo as optimizer
 import short_strangle_rules as rules
 
 
 class OptimizerSearchTests(unittest.TestCase):
+    def test_default_and_custom_ruleset(self):
+        argv = ["short_strangle_monte_carlo.py", "data/wing_1d.csv", "500"]
+        with patch.object(sys, "argv", argv):
+            self.assertEqual(optimizer.parse_args().ruleset, rules.DEFAULT_RULESET_PATH)
+        with patch.object(sys, "argv", argv + ["--ruleset", "custom.json"]):
+            self.assertEqual(optimizer.parse_args().ruleset, Path("custom.json"))
+
     def test_mixed_mutations_explore_beyond_the_previous_bounds(self):
         parameters = rules.load_ruleset(rules.DEFAULT_RULESET_PATH)["parameters"]
         parameters.update(risk_roll_delta=0.40, risk_reposition_delta=0.32)

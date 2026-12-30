@@ -199,6 +199,8 @@ class RuleDecision:
     reasons: tuple[str, ...]
     replacement_rights: tuple[str, ...] = ()
     hold_checks: tuple[tuple[str, tuple[tuple[str, bool], ...]], ...] = ()
+    hold_alert: bool = False
+    reason_alerts: tuple[tuple[str, bool], ...] = ()
 
 
 def classify_position(
@@ -342,7 +344,7 @@ def classify_position(
             f"conditions were met at {dte} DTE"
         )
     if not explain_hold:
-        return RuleDecision("HOLD", (reason,))
+        return RuleDecision("HOLD", (reason,), hold_alert=alert_reached)
 
     # Capture the active rules here, before another symbol loads a different ruleset.
     early_days = (str(EARLY_REPOSITION_MIN_DTE) if EARLY_REPOSITION_MIN_DTE == EARLY_REPOSITION_MAX_DTE
@@ -370,5 +372,5 @@ def classify_position(
         (f"Lowest |Δ| < {LOW_DELTA_TRIGGER:.3f}", low_delta))
     add("Close review", delta_check(close_review_delta, close_threat),
         (f"Strike breach or IV ≥ {vol_spike_ratio:g} × HV", strike_breach or vol_spike))
-    return RuleDecision("HOLD", (reason,), hold_checks=tuple(checks))
+    return RuleDecision("HOLD", (reason,), hold_checks=tuple(checks), hold_alert=alert_reached)
 

@@ -38,12 +38,35 @@ class MultiLegTests(unittest.TestCase):
             result = service.review_details("Account", "FRHC", legs, review, .05)
             current, proposed = result["current"], result["proposed"]
             self.assertEqual(current["strategy"], name)
+            self.assertAlmostEqual(current["callSpread"]["delta"], -.180)
+            self.assertAlmostEqual(proposed["callSpread"]["delta"], .020)
             self.assertEqual(len(current["longLegs"]), len(longs))
             self.assertAlmostEqual(current["netDelta"], delta * 100)
             self.assertAlmostEqual(current["thetaSum"], theta)
             self.assertAlmostEqual(proposed["comboDelta"], delta + .2)
             self.assertAlmostEqual(proposed["thetaSum"], theta - .008)
             self.assertTrue(all(leg["change"] == "Keep" for leg in proposed["longLegs"]))
+
+    def test_jade_lizard_net_greeks_and_retained_wing_after_roll(self):
+        pairs = list(service.option_pairs(self.shorts))
+        legs = pairs[0][2]
+        wing, = service.match_wings(pairs, self.longs)[0]
+        legs["P"].delta, legs["P"].theta = -.298, -.207
+        call = legs["C"]
+        call.delta, call.theta, call.gamma, call.vega = .445, -.045, .0104, .2932
+        wing.delta, wing.theta, wing.gamma, wing.vega = .325, -.0957, .0093, .3172
+        replacement = service.DashboardChainQuote(self.position("C", 195, -1, "20270416").contract, .21, -.01, .4)
+        review = service.GroupReview(185, .4, "ROLL", [], 0, 0, {"C": replacement}, {}, [wing])
+        result = service.review_details("Account", "FRHC", legs, review, .05)
+        current = result["current"]
+        self.assertEqual(current["callSpread"], dict(delta=-.120, theta=-.0507, gamma=-.0011,
+                                                     vega=.024, deltaEstimated=False, thetaEstimated=False))
+        self.assertAlmostEqual(current["comboDelta"], .178)
+        self.assertAlmostEqual(current["thetaSum"], .1563)
+        self.assertEqual(current["legs"][1]["delta"], -.445)
+        self.assertEqual(current["longLegs"][0]["delta"], .325)
+        self.assertIsNone(result["proposed"]["callSpread"])
+        self.assertAlmostEqual(result["proposed"]["comboDelta"], .298 - .21 + .325)
 
     def test_extra_contracts_and_other_expiries_count_once_across_pairs(self):
         pairs = list(service.option_pairs(self.shorts + [self.position("P", 140, -1),
@@ -71,6 +94,7 @@ class MultiLegTests(unittest.TestCase):
             self.assertEqual(check.main(), 0)
         lines = output.call_args_list[0].args[1]
         self.assertIn("Position: Jade lizard", lines)
+        self.assertIn("Net call: delta -0.1800, theta -0.0270, gamma n/a, vega n/a", lines)
         self.assertTrue(any("Long C: strike 210" in line for line in lines))
         self.assertIn("Current position delta sum: +0.120", lines)
         self.assertIn("Current theta sum/day: -0.0070", lines)
@@ -129,6 +153,67 @@ class ProposalQuoteTests(unittest.TestCase):
         self.assertTrue(alerted.hold_checks)
         self.assertIn("shares", alerted.hold_hedges)
 
+    def test_frhc_call_spread_alert_is_independent_of_put(self):
+        rules = service.check.shared_rules
+        self.addCleanup(service.check.activate_ruleset, rules.DEFAULT_RULESET_PATH)
+        service.check.activate_ruleset(rules.DEFAULT_RULESET_PATH.with_name("frhc_1d_best_rules.json"))
+        self.clock.today.return_value = date(2026, 12, 30)
+        self.args.threat_delta, self.args.close_delta = .55, .62
+        for leg in self.legs.values():
+            leg.contract.lastTradeDateOrContractMonth = "20270319"
+        put, call = self.legs["P"], self.legs["C"]
+        put.delta, call.delta = -.306, .418
+        wing = service.DashboardLeg(self.quote("C", 210, .305, 3, 4, "20270319").contract, 1, delta=.305)
+        quotes = MagicMock(return_value=[])
+
+        def review():
+            return service.propose_trade(self.legs, 182.78, 1.163, self.args, (), None, quotes, wings=[wing])
+
+        result = review()
+        self.assertEqual(result.action, "HOLD")
+        self.assertIn("shares", result.hold_hedges)
+        self.assertIn("Put |Δ| 0.306 reached its 0.190", result.reasons[0])
+        self.assertIn("Net call Δ -0.113 is below the 0.190", result.reasons[-1])
+        details = service.review_details("Account", "TEST", self.legs, result, .05)
+        self.assertEqual(details["current"]["callSpread"]["delta"], -.113)
+        self.assertEqual(details["reasonAlerts"], [True, False])
+
+        quotes.reset_mock()
+        put.delta = -.15
+        self.assertFalse(review().hold_hedges)
+        quotes.assert_not_called()
+        wing.delta = .238
+        self.assertFalse(review().hold_hedges)
+        wing.delta = .228
+        call_alert = review()
+        self.assertIn("shares", call_alert.hold_hedges)
+        self.assertEqual(service.review_details("Account", "TEST", self.legs, call_alert, .05)["reasonAlerts"],
+                         [False, True])
+        self.clock.today.return_value = date(2027, 1, 31)  # 47 DTE
+        self.assertEqual(review().action, "NO_TRADE")  # Empty replacement chain
+        quotes.assert_called_with("C", "20270319", 182.78)
+        wing.delta = .305
+        self.assertEqual(review().action, "HOLD")
+        put.delta = -.306
+        # The untested net call is below the 0.14 keep floor, so both sides change.
+        quotes.reset_mock()
+        self.assertEqual(review().action, "NO_TRADE")
+        self.assertEqual([c.args[0] for c in quotes.call_args_list], ["P", "C"])
+
+    def test_reposition_targets_net_call_delta_and_preserves_vertical(self):
+        self.legs["P"].delta = -.21
+        self.legs["C"].delta = .42
+        for leg in self.legs.values():
+            leg.contract.lastTradeDateOrContractMonth = "20270319"
+        wing = service.DashboardLeg(self.quote("C", 210, .37, 3, 4, "20270319").contract, 1, delta=.37)
+        chain = [self.quote("C", strike, delta, 3, 4, "20270319")
+                 for strike, delta in [(180, .64), (185, .61), (200, .42), (210, .37), (220, .20)]]
+        result = service.propose_trade(self.legs, 182, .5, self.args, (), None, lambda *_: chain, wings=[wing])
+        self.assertEqual(result.action, "REPOSITION")
+        self.assertEqual(result.replacements["C"].contract.strike, 185)
+        details = service.review_details("Account", "TEST", self.legs, result, .05)
+        self.assertEqual(details["proposed"]["callSpread"]["delta"], -.24)
+
     def test_hold_shows_independent_share_and_option_hedges_below_min_spot(self):
         self.legs["P"].delta = -.306
         self.legs["C"].delta = .416
@@ -138,7 +223,7 @@ class ProposalQuoteTests(unittest.TestCase):
             self.quote("C", 215, .08, 1.50, 1.90, "20270115"),
             self.quote("C", 220, .11, 1.10, 1.20),
         ])
-        rule = service.check.shared_rules.RuleDecision("HOLD", ())
+        rule = service.check.shared_rules.RuleDecision("HOLD", (), hold_alert=True)
         with patch.object(service.check, "decision", return_value=rule):
             review = service.propose_trade(self.legs, 178, .5, self.args, (), None, quotes)
         quotes.assert_called_once_with("C", "20270115", 178)

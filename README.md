@@ -213,6 +213,8 @@ Add further underlyings by extending the `UNDERLYINGS` dict in `greeks_service.p
 
 Downloads historical stock or index candles from IBKR and writes them to CSV. Supply the
 ticker, a bar size, and at least one of `lookback` or `--start-date`.
+The default CSV path uses the lowercase ticker and requested bar size.
+For example, `WING 1y 1d` writes `data/wing_1d.csv`. Use `--output` to choose a different path.
 
 | Argument | What it controls |
 |---|---|
@@ -228,7 +230,7 @@ is supplied. The historical downloader starts at client ID `782` by default.
 Use `--client-id` or `IB_HISTORICAL_CLIENT_ID` to choose another starting ID.
 
 ```powershell
-py -3 .\ibkr_historical.py AGQ 1y 1d --output .\data\agq_1d.csv
+py -3 .\ibkr_historical.py AGQ 1y 1d
 py -3 .\ibkr_historical.py AGQ 1y 1d --average-close
 py -3 .\ibkr_historical.py SPX 3y 1d --average-close
 py -3 .\ibkr_historical.py AGQ 1y 1d --start-date 2023-01-01 --output .\data\agq_2023_1d.csv
@@ -357,7 +359,13 @@ Matching same-ticker stock positions are included in the current delta total.
 Both the spot check and Panopticon include long options in current and
 proposed delta and daily theta. Each option Greek is multiplied by its
 signed quantity. Totals are per share, and the dashboard also shows net
-delta in shares. Only the short pair drives the adjustment rules.
+delta in shares. The spot check and dashboard treat a short call and its
+higher-strike long calls at the same expiry as one call leg. **Net call**
+shows their signed, quantity-weighted delta, theta, gamma and vega. The
+call needle, alerts, tightening and replacement selection use the net
+delta and the regular strangle ruleset. A short call at −0.418 and a
+long call at +0.305 move the needle to −0.113. When the short call rolls
+to another expiry, the retained long still counts toward combo totals.
 Long legs stay in place when the short strikes or expiries change.
 
 Within each account, ticker, currency, trading class and multiplier, the
@@ -567,10 +575,10 @@ Use `IB_STRANGLE_SERVICE_CLIENT_ID` to set the dashboard's starting client ID.
   pair for the same account, symbol and currency, excluding pairs already
   shown in other panels. If the match is unclear, a warning appears above
   the previous snapshot. Use **Refresh positions** to rebuild the list.
-- When both short legs are below the alert threshold and the decision is
+- When both sides are below their respective alerts and the decision is
   **HOLD**, the panel recommends keeping the position and gives the reason.
   It skips the checklist and hedge search.
-- When a short leg reaches the alert threshold and the decision is still
+- When either side reaches its alert threshold and the decision is still
   **HOLD**, the Proposed trade panel compares the current
   DTE and absolute leg deltas with the active ruleset. Each action lists its
   met and unmet conditions, including any optional risk rules.
@@ -742,8 +750,9 @@ Panopticon exposes the setting under **Edit strategy rules → Hedge rules**.
 
 ### Monte Carlo optimizer (`short_strangle_monte_carlo.py`)
 
-Run the optimizer with a daily OHLC CSV, a count of evaluations, and the
-required starting ruleset. It evaluates the supplied parameters as written.
+Run the optimizer with a daily OHLC CSV and an evaluation count. It starts
+from `data/short_strangle_rules.json` by default. Use `--ruleset PATH` to
+select a different starting ruleset. It evaluates the starting parameters as written.
 The search alternates between local adjustments, changes to related settings,
 mixed mutations across entry, timing, volatility, and management rules, and
 broad restarts. Candidates can try entry targets from 21 to 120 DTE, roll

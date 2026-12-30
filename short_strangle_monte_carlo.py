@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Adaptive Monte Carlo search for short-strangle strategy rules.
 
-Usage: python short_strangle_monte_carlo.py OHLC.csv ITERATIONS --ruleset RULES.json
+Usage: python short_strangle_monte_carlo.py OHLC.csv ITERATIONS [--ruleset RULES.json]
 
 The selection score subtracts estimated execution costs and maximum daily-close
 drawdown from gross PnL. Each trade ledger row counts as one fill.
@@ -86,7 +86,8 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("csv", type=Path, help="Daily OHLC CSV from ibkr_historical.py")
     parser.add_argument("iterations", type=int, help="Number of rulesets to evaluate, including the starting ruleset")
-    parser.add_argument("--ruleset", type=Path, required=True, help="Starting strategy ruleset JSON")
+    parser.add_argument("--ruleset", type=Path, default=shared_rules.DEFAULT_RULESET_PATH,
+                        help="Starting strategy ruleset JSON (default: data/short_strangle_rules.json)")
     parser.add_argument("--ticker", help="Ticker for the saved ruleset title (default: inferred from the CSV filename)")
     parser.add_argument(
         "--cost-per-trade", type=float, default=DEFAULT_COST_PER_TRADE,
