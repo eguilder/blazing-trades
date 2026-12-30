@@ -52,6 +52,7 @@ html.chart-dialog-open { overflow: hidden; }
 .rule-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 10px; }
 .rule-field { display: grid; gap: 4px; font-size: .9rem; }
 .rule-field input { width: 100%; }
+.rule-field input.rule-changed { background: #244e76; border-color: var(--blue); }
 .rule-field small { color: var(--muted); font-size: .78rem; }
 .rule-label-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .rule-info {

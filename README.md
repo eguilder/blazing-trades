@@ -568,9 +568,10 @@ Use `IB_STRANGLE_SERVICE_CLIENT_ID` to set the dashboard's starting client ID.
 - Opening or reloading **Positions** in a new page requests current positions
   and quotes from IBKR using the startup ruleset.
   **Refresh positions** updates the rulesets in use. On the first refresh,
-  **IBKR positions** appears as soon as the open positions arrive. Each short
-  strangle gets its own block with current and proposed cards, a ruleset
-  selector, and the snapshot time.
+  **IBKR positions** appears as soon as the open positions arrive. Once the
+  reviews load, each short strangle gets a tab with current and proposed
+  cards, a ruleset selector, and the snapshot time. The last tab, **IBKR
+  positions**, groups all instruments by ticker in alphabetical order.
 - The service opens an IBKR session for account data and what-if previews on
   the first Positions refresh and reuses it for later refreshes and ruleset
   changes. It reconnects on refresh if TWS or Gateway has dropped the session.
@@ -638,8 +639,10 @@ Use `IB_STRANGLE_SERVICE_CLIENT_ID` to set the dashboard's starting client ID.
   SMART routing, which the TWS API excludes from margin previews.
 - Use the controls in either card’s top-right corner to collapse it to a
   summary or open it in a large overlay. **Restore** or Esc closes the overlay.
-  The combo’s own control collapses both cards to a summary with the ticker,
-  net premium, expiry, strikes, combo delta, and proposed action.
+- Select a ticker tab to see its current position and proposed trade. Each tab
+  shows the combo premium, delta and action. When a ticker has multiple positions,
+  the tabs also show expiry, strikes and account. Use the left and right arrow
+  keys to switch tabs, or Home and End to jump to the first tab and **IBKR positions**.
 - The IV column shows each contract’s IBKR implied volatility, with its source
   in the tooltip. The service uses IBKR option-chain ticks for delta, theta,
   gamma, and vega, and can ask IBKR to fill missing fields from a valid

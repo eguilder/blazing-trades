@@ -18,7 +18,7 @@ const panelResults = new Map();
 const comboSelections = new Map();
 let excessLiquidity = [];
 const collapsedPanels = new Set();
-const collapsedCombos = new Set();
+let activeCombo;
 let snapshot, renderedAt, rosterResult, revision, pendingCombo, pendingSelection, loadingPortfolio = false;
 let initialRefreshPending = true;
 let levels = [], charts = [], rulesetCatalog = [], blocks = [];
@@ -41,24 +41,32 @@ function table(headers, rows, label) {
 
 function showPortfolio({positions, reviews = [], warnings = [], unpaired = 0}, preview = false) {
   const order = new Intl.Collator("en", {numeric: true, sensitivity: "base"});
-  const sortedPositions = [...positions].sort((a, b) =>
-    order.compare(a.description, b.description) || order.compare(a.account, b.account));
-  $("portfolio").hidden = false;
-  $("portfolio").open = !reviews.length;
+  const groups = new Map();
+  for (const position of positions) {
+    const ticker = position.symbol?.trim().toUpperCase() || "Unknown";
+    if (!groups.has(ticker)) groups.set(ticker, []);
+    groups.get(ticker).push(position);
+  }
   $("portfolio-title").textContent = 'IBKR positions · ' + positions.length +
     (unpaired ? ' · ' + unpaired + ' unmatched short option legs' : '');
-  $("portfolio-table").innerHTML = positions.length ? table(
-    ["Instrument", "Type", "Strike", "Quantity", "Avg cost", "Currency", "Account"],
-    sortedPositions.map(position => [escape(position.description), escape(position.type), strikePrice(position.strike), qty(position.quantity),
-      num(position.averageCost), escape(position.currency), escape(position.account)]),
-    "IBKR portfolio"
-  ) : '<p class="empty">No open positions matched this view.</p>';
+  $("portfolio-table").innerHTML = positions.length ? [...groups.keys()].sort(order.compare).map(ticker => {
+    const rows = groups.get(ticker).sort((a, b) =>
+      order.compare(a.description, b.description) || order.compare(a.account, b.account));
+    return '<section class="ticker-frame"><h3>' + escape(ticker) + '</h3><div class="details">' + table(
+      ["Instrument", "Type", "Strike", "Quantity", "Avg cost", "Currency", "Account"],
+      rows.map(position => [escape(position.description), escape(position.type), strikePrice(position.strike),
+        qty(position.quantity), num(position.averageCost), escape(position.currency), escape(position.account)]),
+      escape(ticker) + " positions"
+    ) + '</div></section>';
+  }).join("") : '<p class="empty">No open positions matched this view.</p>';
   if (warnings.length) {
     $("portfolio-table").insertAdjacentHTML("afterbegin", '<ul>' +
       warnings.map(warning => '<li>' + escape(warning) + '</li>').join("") + '</ul>');
   }
-  if (preview) return;
-  renderReview();
+  if (!preview && !reviews.length && positions.length) {
+    $("portfolio-table").insertAdjacentHTML("afterbegin", '<p class="notice">No matched short put and call pairs available for review.</p>');
+  }
+  renderReview(positions.length, groups.size);
 }
 
 function expiries(group) {
@@ -162,7 +170,50 @@ function tradeCopy(group) {
     }).join("") + '</ul>' : "") + '</div>';
 }
 
-function renderReview() {
+function actionBadge(group) {
+  const action = group.action === "HOLD" && (group.holdHedges?.shares || group.holdHedges?.option)
+    ? "HEDGE" : group.action;
+  return '<span class="badge ' + (action === "HOLD" ? "" : "alert") + '">' +
+    escape(action.replaceAll("_", " ")) + '</span>';
+}
+
+function comboPremium({current, currency}) {
+  return numeric(current.comboPremium)
+    ? current.comboPremium.toLocaleString(undefined, /^[A-Z]{3}$/.test(currency)
+      ? {style: "currency", currency, minimumFractionDigits: 2, maximumFractionDigits: 2}
+      : {minimumFractionDigits: 2, maximumFractionDigits: 2})
+    : "Unavailable";
+}
+
+function renderComboTab({key, group}, index) {
+  const selected = key === activeCombo;
+  const [put, call] = group.current.legs;
+  const detail = escape(expiries(group)) + ' · ' + strikePrice(put.strike) + 'P / ' +
+    strikePrice(call.strike) + 'C · ' + escape(group.account);
+  const repeated = blocks.some(other => other.key !== key && other.group.symbol === group.symbol);
+  return '<button type="button" role="tab" id="combo-tab-' + index + '" aria-controls="combo-' + index +
+    '" aria-selected="' + selected + '" tabindex="' + (selected ? 0 : -1) + '" data-combo-tab="' + index +
+    '" title="' + detail + '"><span><strong>' + escape(group.symbol) + '</strong>' + actionBadge(group) +
+    '</span><small>' + escape(comboPremium(group)) + ' · Δ ' + signed(group.current.comboDelta) + '</small>' +
+    (repeated ? '<small>' + detail + '</small>' : '') + '</button>';
+}
+
+function selectCombo(index, focus = true) {
+  const portfolioSelected = index === blocks.length;
+  // The loading preview should not override the first matched position.
+  if (snapshot) activeCombo = portfolioSelected ? "portfolio" : blocks[index].key;
+  for (const tab of $("review").querySelectorAll("[data-combo-tab]")) {
+    const selected = Number(tab.dataset.comboTab) === index;
+    tab.setAttribute("aria-selected", String(selected));
+    tab.tabIndex = selected ? 0 : -1;
+    $(tab.getAttribute("aria-controls")).hidden = !selected;
+    if (selected && focus) tab.focus();
+  }
+  $("dial-note").hidden = portfolioSelected;
+  redraw();
+}
+
+function renderReview(positionCount, tickerCount) {
   const openPanel = maximizedPanel;
   positionOverlay.restore(false);
   charts = [];
@@ -170,16 +221,24 @@ function renderReview() {
     const key = group.comboKey;
     return panelResults.get(key) || {key, group, ruleset: group.rulesetKey || rosterResult.ruleset, result: rosterResult};
   });
-  if (!blocks.length) {
-    $("review").innerHTML = '<div class="notice">No matched short put and call pairs available for review.</div>';
-    return;
-  }
-  $("review").innerHTML = blocks.map(renderBlock).join("") +
-    '<p class="model-note">The white needle shows combo Δ. The longer orange needle shows put Δ and the shorter one shows call Δ. Behind the delta dial, the shaded blue needle points to Spot on the price arc. The teal IV markers show an approximate one-standard-deviation move from spot. The proposed price arc spans two standard deviations when both legs have IV. The lower and upper bounds use the put’s and call’s respective IV and time to expiry. Θ, Γ and Vega are per-share option Greeks. * Locally estimated Greek.</p>';
+  const selectedIndex = activeCombo === "portfolio" || !blocks.length
+    ? blocks.length : Math.max(0, blocks.findIndex(block => block.key === activeCombo));
+  $("review").innerHTML = '<div class="combo-tabs" role="tablist" aria-label="Positions">' +
+    blocks.map(renderComboTab).join("") +
+    '<button type="button" role="tab" id="portfolio-tab" aria-controls="portfolio" data-combo-tab="' + blocks.length +
+    '"><span><strong>IBKR positions</strong><span class="badge">' + positionCount + '</span></span>' +
+    '<small>' + tickerCount + (tickerCount === 1 ? ' ticker' : ' tickers') + '</small></button></div>' +
+    blocks.map(renderBlock).join("") +
+    '<p id="dial-note" class="model-note">The white needle shows combo Δ. The longer orange needle shows put Δ and the shorter one shows call Δ. Behind the delta dial, the shaded blue needle points to Spot on the price arc. The teal IV markers show an approximate one-standard-deviation move from spot. The proposed price arc spans two standard deviations when both legs have IV. The lower and upper bounds use the put’s and call’s respective IV and time to expiry. Θ, Γ and Vega are per-share option Greeks. * Locally estimated Greek.</p>';
   for (const block of $("review").querySelectorAll(".strangle-block")) {
     addComboCharts(block, blocks[Number(block.dataset.position)].group);
   }
-  redraw();
+  selectCombo(selectedIndex, false);
+  const selectedTab = $("review").querySelector('.combo-tabs [aria-selected="true"]');
+  const strip = selectedTab.parentElement;
+  if (strip.scrollWidth > strip.clientWidth) {
+    strip.scrollLeft = selectedTab.getBoundingClientRect().left - strip.getBoundingClientRect().left - 5;
+  }
   if (openPanel) {
     const panel = [...$("review").querySelectorAll("[data-panel]")]
       .find(element => element.dataset.panel === openPanel);
@@ -210,7 +269,7 @@ function updateCombo(index, block) {
   if (oldKey !== block.key) {
     panelResults.delete(oldKey);
     if (comboSelections.delete(oldKey)) comboSelections.set(block.key, block.ruleset);
-    if (collapsedCombos.delete(oldKey)) collapsedCombos.add(block.key);
+    if (activeCombo === oldKey) activeCombo = block.key;
     for (const view of [":current", ":proposed"]) {
       if (collapsedPanels.delete(oldKey + view)) collapsedPanels.add(block.key + view);
     }
@@ -222,6 +281,10 @@ function updateCombo(index, block) {
   const replacement = previous.nextElementSibling;
   previous.remove();
   blocks[index] = block;
+  const tab = $("combo-tab-" + index);
+  const focused = tab === document.activeElement;
+  tab.outerHTML = renderComboTab(block, index);
+  if (focused) $("combo-tab-" + index).focus();
   const firstChart = charts.length;
   addComboCharts(replacement, block.group);
   for (const chart of charts.slice(firstChart)) drawDial(chart);
@@ -233,20 +296,8 @@ function updateCombo(index, block) {
 }
 
 function renderBlock({group, ruleset, result}, index) {
-  const {symbol, currency, account, current, proposed, historicalVol, action} = group;
-  const collapsed = collapsedCombos.has(group.comboKey);
-  const contentId = "combo-content-" + index;
-  const toggleLabel = collapsed ? "Expand combo" : "Collapse combo";
+  const {symbol, currency, account, current, proposed, historicalVol} = group;
   const minDte = Math.min(...current.legs.map(leg => leg.dte));
-  const [put, call] = current.legs;
-  const summary = escape(expiries(group)) + ' · Put ' + strikePrice(put.strike) + ' / Call ' +
-    strikePrice(call.strike) + ' · Combo Δ ' + signed(current.comboDelta) + ' · ' +
-    escape(action.replaceAll("_", " "));
-  const premium = numeric(current.comboPremium)
-    ? current.comboPremium.toLocaleString(undefined, /^[A-Z]{3}$/.test(currency)
-      ? {style: "currency", currency, minimumFractionDigits: 2, maximumFractionDigits: 2}
-      : {minimumFractionDigits: 2, maximumFractionDigits: 2})
-    : "Unavailable";
   const options = rulesetCatalog.map(item => '<option value="' + escape(item.key) + '"' +
     (item.key === ruleset ? ' selected' : '') + '>' + escape(item.name === item.file ? item.file :
       item.name + " · " + item.file) + '</option>').join("");
@@ -254,25 +305,23 @@ function renderBlock({group, ruleset, result}, index) {
     qty(wing.quantity) + ' ' + rightName(wing.right) + ' ' + strikePrice(wing.strike));
   const heading = '<header class="block-heading"><div class="position-heading"><span class="ticker-badge">' +
     escape(symbol) + '</span><div><h2 title="Net extrinsic premium at current quotes">Combo Premium <strong>' +
-    escape(premium) + '</strong></h2><p class="combo-summary">' + summary +
-    '</p><div class="combo-metadata"><p>' + escape(expiries(group)) + ' · ' + minDte +
+    escape(comboPremium(group)) + '</strong></h2><div class="combo-metadata"><p>' + escape(expiries(group)) + ' · ' + minDte +
     ' DTE · ' + escape(account) + ' · HV ' + percent(historicalVol) + '</p>' +
     (wings.length ? '<p>' + escape(current.strategy) + ' · Long ' + escape(wings.join(' · ')) + '</p>' : '') +
     (result ? '<p>' + (result.cached ? 'Cached snapshot ' : 'Snapshot ') +
       escape(new Date(result.updatedAt).toLocaleString()) + '</p>' : '') +
     '</div></div></div><div class="combo-header-actions"><div class="ruleset-controls"><label class="picker"><span class="label">Ruleset</span>' +
     '<select data-ruleset>' + options + '</select></label><button type="button" data-reload ' +
-    'title="Reload this combo with fresh data">Reload</button></div><button type="button" data-combo-collapse ' +
-    'aria-controls="' + contentId + '" aria-expanded="' + !collapsed + '" aria-label="' + toggleLabel +
-    '" title="' + toggleLabel + '">' + (collapsed ? '+' : '−') + '</button></div></header>';
-  return '<section class="strangle-block' + (collapsed ? ' combo-collapsed' : '') + '" data-position="' + index +
-    '">' + heading + '<div class="notice warning" data-panel-error role="status" hidden></div>' +
-    '<div class="combo-content" id="' + contentId + '"><div class="panels">' +
+    'title="Reload this combo with fresh data">Reload</button></div></div></header>';
+  return '<section class="strangle-block" role="tabpanel" id="combo-' + index + '" aria-labelledby="combo-tab-' +
+    index + '" data-position="' + index + '"' + (group.comboKey === activeCombo ? '' : ' hidden') +
+    '>' + heading + '<div class="notice warning" data-panel-error role="status" hidden></div>' +
+    '<div class="panels">' +
     card("Current position", group, current, false, index) + card("Proposed trade", group, proposed, true, index) +
     '</div>' + (current.shares && snapshot.reviews.filter(other => other.account === account &&
       other.symbol === symbol && other.currency === currency).length > 1 ?
       '<p class="model-note">This stock position is shared with other reviews for the same underlying and account. Share-equivalent deltas across these reviews overlap.</p>' : "") +
-    '</div></section>';
+    '</section>';
 }
 
 function card(title, group, position, proposed, index) {
@@ -287,10 +336,8 @@ function card(title, group, position, proposed, index) {
     (!proposed && numeric(position.comboPremium) ? " · Premium " + num(position.comboPremium) + " " + currency : "") :
     action.replaceAll("_", " ") + " · " + (group.reasons[0] || "No proposed adjustment.");
   const copy = proposed ? tradeCopy(group) : "";
-  const badgeAction = action === "HOLD" && (group.holdHedges?.shares || group.holdHedges?.option)
-    ? "HEDGE" : action;
   const badge = proposed
-    ? '<span class="badge ' + (badgeAction === "HOLD" ? "" : "alert") + '">' + escape(badgeAction.replaceAll("_", " ")) + '</span>'
+    ? actionBadge(group)
     : '<span class="badge">AT SNAPSHOT</span>';
   const start = '<section class="card' + (proposed ? ' proposed' : '') + (collapsed ? ' is-collapsed' : '') +
     '" data-panel="' + escape(panelKey) + '" data-panel-title="' + escape(symbol + " · " + title) + '">' +
@@ -721,20 +768,20 @@ $("review").addEventListener("change", event => {
   const block = blocks[Number(event.target.closest(".strangle-block").dataset.position)];
   load("select", event.target.value, block.key);
 });
+$("review").addEventListener("keydown", event => {
+  if (!event.target.matches("[data-combo-tab]")) return;
+  const index = Number(event.target.dataset.comboTab);
+  const count = blocks.length + 1;
+  const next = {ArrowLeft: (index + count - 1) % count,
+    ArrowRight: (index + 1) % count, Home: 0, End: count - 1}[event.key];
+  if (!Number.isInteger(next)) return;
+  event.preventDefault();
+  selectCombo(next);
+});
 $("review").addEventListener("click", event => {
-  const comboControl = event.target.closest("[data-combo-collapse]");
-  if (comboControl) {
-    const block = comboControl.closest(".strangle-block");
-    const {key} = blocks[Number(block.dataset.position)];
-    const collapsed = block.classList.toggle("combo-collapsed");
-    if (collapsed) collapsedCombos.add(key);
-    else collapsedCombos.delete(key);
-    const label = collapsed ? "Expand combo" : "Collapse combo";
-    comboControl.textContent = collapsed ? "+" : "−";
-    comboControl.title = label;
-    comboControl.setAttribute("aria-label", label);
-    comboControl.setAttribute("aria-expanded", String(!collapsed));
-    if (!collapsed) redraw();
+  const tab = event.target.closest("[data-combo-tab]");
+  if (tab) {
+    selectCombo(Number(tab.dataset.comboTab));
     return;
   }
   const panelControl = event.target.closest("[data-collapse], [data-maximize]");

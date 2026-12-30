@@ -26,10 +26,10 @@
 <main id="positions-workspace" role="tabpanel" aria-labelledby="positions-tab">
   <div class="notice" id="notice" role="status" aria-live="polite">Loading positions…</div>
   <div id="review"></div>
-  <details class="portfolio" id="portfolio" hidden>
-    <summary id="portfolio-title">IBKR positions</summary>
-    <div class="details" id="portfolio-table"></div>
-  </details>
+  <section class="portfolio" id="portfolio" role="tabpanel" aria-labelledby="portfolio-tab" hidden>
+    <h2 id="portfolio-title">IBKR positions</h2>
+    <div id="portfolio-table"></div>
+  </section>
 </main>
 <main id="backtest-workspace" role="tabpanel" aria-labelledby="backtest-tab" hidden>
   <iframe id="backtest-frame" title="Short strangle backtest and ruleset ratings"

@@ -79,7 +79,11 @@ function renderRulesEditor(data) {
     const label = document.createElement('span'); label.textContent = RULE_LABELS[key] || key.replaceAll('_', ' ');
     const info = document.createElement('span'); info.className = 'rule-info'; info.textContent = 'i'; info.title = RULE_INFO[key] || `Strategy setting: ${key.replaceAll('_', ' ')}.`; info.tabIndex = 0; info.setAttribute('role', 'img'); info.setAttribute('aria-label', info.title);
     labelRow.append(label, info);
-    const input = document.createElement('input'); input.type = 'number'; input.required = true; input.dataset.ruleKey = key; input.value = String(value);
+    const input = document.createElement('input'); input.type = 'number'; input.required = true; input.dataset.ruleKey = key;
+    input.defaultValue = String(value);
+    input.addEventListener('input', () => {
+      input.classList.toggle('rule-changed', input.valueAsNumber !== Number(input.defaultValue));
+    });
     if (INTEGER_RULES.has(key)) { input.min = '1'; input.step = '1'; }
     else if (key.includes('delta')) { input.min = '0'; input.max = '1'; input.step = '0.01'; }
     else if (key === 'hedge_min_spot') { input.min = '0'; input.step = 'any'; }
@@ -112,7 +116,7 @@ function applyRuleset(data, {renderEditor = true, edited = false} = {}) {
   LOW_DELTA_TRIGGER=p.low_delta_trigger; LOW_DELTA_REPLACE_BELOW=p.low_delta_replace_below; VOL_WINDOW=p.vol_window; VOL_BASELINE_WINDOW=p.vol_baseline_window;
   CONTRACT_MULTIPLIER=p.contract_multiplier; SHARES_PER_CONTRACT=p.shares_per_contract; RULESET=data;
   if (renderEditor) { renderRulesEditor(data); $('rules-summary').open = true; RULESET_EDITED = false; }
-  else if (edited) RULESET_EDITED = true;
+  else RULESET_EDITED = edited;
   $('rule-distinction').textContent = `These are separate thresholds: the general action alert is ${ALERT_DELTA.toFixed(2)}, while the long-DTE reposition rule uses ${THREAT_DELTA.toFixed(2)} for DTE above ${LONG_REPOSITION_MIN_DTE}.`;
   const list=[`Expiry selection: standard monthly expirations only; entry/roll DTE is a target, using the first monthly expiry on or after it`,`Entry: ${ENTRY_DTE} target DTE, each leg near ${ENTRY_DELTA.toFixed(2)} absolute delta`,`Replacement target: absolute delta <= ${REPLACEMENT_DELTA.toFixed(2)}`,`General action alert threshold: ${ALERT_DELTA.toFixed(2)} absolute delta (used by roll, hedge, low-delta, and early-reposition rules)`,`Roll: DTE <= ${ROLL_DTE} with a threatened leg; replace both legs into one new monthly expiration`,`Reposition: keep the untested leg unchanged when |delta| >= ${SINGLE_LEG_KEEP_DELTA_MIN.toFixed(2)}; if below, reposition it too toward ${LOW_DELTA_REPLACEMENT_TARGET.toFixed(2)}`,`Temporary-close trigger: delta >= ${CLOSE_REVIEW_DELTA.toFixed(2)} and either a strike breach or rolling realized volatility >= baseline x ${VOL_SPIKE_RATIO.toFixed(2)}; backtest buys back both legs at the daily close, realizes PnL, and can enter again on the next eligible bar`,`Stock hedge settings apply to live reviews. This OHLC backtest has no option spreads or account liquidity, so it does not open stock hedges.`,`Low-delta reposition: both legs < ${ALERT_DELTA.toFixed(2)}, one < ${LOW_DELTA_TRIGGER.toFixed(2)}; replace legs < ${LOW_DELTA_REPLACE_BELOW.toFixed(2)} toward ${LOW_DELTA_REPLACEMENT_TARGET.toFixed(2)}`,`Early reposition: ${EARLY_REPOSITION_MIN_DTE}-${EARLY_REPOSITION_MAX_DTE} DTE, triggered at a short leg's |delta| >= ${ALERT_DELTA.toFixed(2)}`,`Long-DTE reposition: DTE > ${LONG_REPOSITION_MIN_DTE}; threatened-leg delta >= ${LONG_REPOSITION_DELTA.toFixed(2)}`,`Rolling-volatility spike: current rolling realized volatility >= baseline x ${VOL_SPIKE_RATIO.toFixed(2)}`];
   if (EARLY_REPOSITION_MAX_DTE < LONG_REPOSITION_MIN_DTE) list.push(`DTE ${EARLY_REPOSITION_MAX_DTE + 1}-${LONG_REPOSITION_MIN_DTE}: no standard early or long reposition rule`);
@@ -127,7 +131,7 @@ function updateRulesFromEditor() {
   let changed = false;
   for (const input of $('rules-editor').querySelectorAll('input[data-rule-key]')) {
     if (!input.checkValidity() || !Number.isFinite(input.valueAsNumber)) throw Error(`Enter a valid value for ${RULE_LABELS[input.dataset.ruleKey] || input.dataset.ruleKey}.`);
-    if (updated.parameters[input.dataset.ruleKey] !== input.valueAsNumber) changed = true;
+    if (input.valueAsNumber !== Number(input.defaultValue)) changed = true;
     updated.parameters[input.dataset.ruleKey] = input.valueAsNumber;
   }
   applyRuleset(updated, {renderEditor: false, edited: changed});
